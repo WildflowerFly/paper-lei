@@ -23,5 +23,5 @@ fn main() {
             ipc::save_document_as
         ])
         .run(tauri::generate_context!())
-        .expect("无法启动 Markdown Studio");
+        .expect("无法启动 PaperLei");
 }

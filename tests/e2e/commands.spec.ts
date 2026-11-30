@@ -25,9 +25,26 @@ test('dispatches the same view command from menu, toolbar and shortcut', async (
   await page.getByRole('button', { name: '视图', exact: true }).click()
   await page.getByRole('menuitem', { name: '仅源码' }).click()
   await expect(page.locator('.workbench')).toHaveClass(/mode-source/)
-  await page.getByRole('button', { name: '双栏', exact: true }).click()
+  const layout = page.getByRole('combobox', { name: '文档布局' })
+  await expect(layout).toHaveValue('source')
+  await layout.selectOption('split')
   await expect(page.locator('.workbench')).toHaveClass(/mode-split/)
   await page.keyboard.press('Control+B')
   await expect(page.locator('.app-shell')).toHaveClass(/nav-collapsed/)
   await expect(page.getByRole('status', { name: '命令反馈' })).toContainText('已执行：导航')
+})
+
+test('places the layout dropdown before the named icon-only actions', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.goto('/')
+  const actions = page.locator('.toolbar-actions')
+  const layout = actions.getByRole('combobox', { name: '文档布局' })
+  await layout.focus()
+  for (const name of ['切换导航栏', '保存', '导出', '切换到深色主题', '打开设置']) {
+    await page.keyboard.press('Tab')
+    const button = actions.getByRole('button', { name })
+    await expect(button).toBeFocused()
+    await expect(button).toHaveText('')
+    await expect(button.locator('svg').first()).toBeVisible()
+  }
 })

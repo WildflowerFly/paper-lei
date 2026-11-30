@@ -8,10 +8,11 @@ for (const theme of ['light', 'dark'] as const) {
     })
     await page.emulateMedia({ colorScheme: theme })
     await page.goto('/')
-    await expect(
-      page.getByRole('heading', { name: 'Markdown Studio', exact: true }).first(),
-    ).toBeVisible()
-    await expect(page.getByText('本地 Markdown 工作台')).toBeVisible()
+    await expect(page).toHaveTitle('PaperLei')
+    await expect(page.getByRole('main', { name: 'PaperLei' })).toBeVisible()
+    await expect(page.locator('.app-toolbar')).not.toContainText('PaperLei')
+    await expect(page.getByRole('complementary', { name: '工作区导航' })).toBeVisible()
+    await expect(page.getByText('本地 Markdown 工作台')).toHaveCount(0)
     expect(external).toEqual([])
   })
 }

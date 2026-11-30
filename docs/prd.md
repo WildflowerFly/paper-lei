@@ -1,7 +1,7 @@
-# Markdown Studio 产品需求文档（PRD）
+# PaperLei 产品需求文档（PRD）
 
 **文档版本：** V1.0  
-**产品名称：** Markdown Studio  
+**产品名称：** PaperLei<br>
 **产品类型：** Windows 桌面 Markdown 编辑与阅读软件  
 **目标平台：** Windows 10 / Windows 11  
 **文档状态：** 初始开发需求基线
@@ -16,13 +16,13 @@ Markdown 是一种轻量级标记语言，具有语法简单、可读性强、�
 
 目前市面上的 Markdown 编辑软件虽然具备较为完善的编辑与阅读能力，但不同产品在界面设计、操作体验、文件管理和功能复杂度方面存在差异。
 
-本项目计划开发一款名为 Markdown Studio 的 Windows 桌面应用，为用户提供简洁、高效、直观的 Markdown 文档编辑和阅读体验。
+本项目计划开发一款名为 PaperLei 的 Windows 桌面应用，为用户提供简洁、高效、直观的 Markdown 文档编辑和阅读体验。
 
 软件以 Typora 为主要产品参考对象，采用左右分屏的交互形式，将 Markdown 源码编辑与实时渲染预览结合起来，使用户能够在编写 Markdown 内容的同时查看最终排版效果。
 
 ## 1.2 产品定位
 
-Markdown Studio 是一款以本地文件为核心的 Markdown 编辑与阅读工具。
+PaperLei 是一款以本地文件为核心的 Markdown 编辑与阅读工具。
 
 主要定位如下：
 
@@ -936,7 +936,7 @@ Markdown：
 
 ## 6.1 核心数据存储
 
-Markdown Studio 采用本地文件直接读写方式。
+PaperLei 采用本地文件直接读写方式。
 
 文档以用户原始 `.md` 文件为最终存储载体。
 
@@ -1392,7 +1392,7 @@ V1.0 暂不考虑：
 
 # 14. 产品成功标准
 
-Markdown Studio 第一版应达到以下目标：
+PaperLei 第一版应达到以下目标：
 
 1. 用户可以方便地打开和管理本地 Markdown 文件。
     

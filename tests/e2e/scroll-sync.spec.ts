@@ -124,11 +124,10 @@ test('retains the reading block after delayed image sizing, resizing, editing an
   await page.getByRole('tab', { name: /README\.md/ }).click()
   await expect.poll(() => headingDistance(page, 12)).toBeLessThan(3)
   await page.screenshot({ path: info.outputPath('light.png') })
-  await page.getByRole('button', { name: '当前主题' }).click()
-  await page.getByRole('button', { name: '当前主题' }).click()
+  await page.getByRole('button', { name: '切换到深色主题' }).click()
   await expect(preview(page).locator('html')).toHaveAttribute('data-theme', 'dark')
   await expect.poll(() => headingDistance(page, 12)).toBeLessThan(3)
-  await page.screenshot({ path: info.outputPath('dark.png') })
+  await page.screenshot({ path: info.outputPath('dark.png'), animations: 'disabled' })
 })
 
 test('view menu switches independent scrolling on and remembers the choice', async ({ page }) => {

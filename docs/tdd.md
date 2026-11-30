@@ -1,4 +1,4 @@
-# Markdown Studio 技术设计文档（TDD）
+# PaperLei 技术设计文档（TDD）
 
 | 项目 | 内容 |
 | --- | --- |

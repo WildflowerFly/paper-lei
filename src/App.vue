@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import UiButton from './components/ui/UiButton.vue'
 import UiDialog from './components/ui/UiDialog.vue'
+import UiIcon from './components/ui/UiIcon.vue'
+import UiTooltip from './components/ui/UiTooltip.vue'
 import MarkdownEditor from './components/editor/MarkdownEditor.vue'
 import {
   commandIsEnabled,
@@ -33,7 +35,7 @@ import {
 } from './services/document-conflict'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
-type NavTab = 'files' | 'search' | 'outline'
+type NavTab = 'files' | 'outline'
 type FileEntry = {
   id: string
   label: string
@@ -73,6 +75,12 @@ const layoutMode = ref<LayoutMode>(persisted.settings.layout.mode)
 const narrowPane = ref<'preview' | 'source'>(persisted.settings.layout.narrowPane)
 const scrollSync = ref(persisted.settings.layout.scrollSync)
 const themePreference = ref<ThemePreference>(persisted.settings.theme)
+const systemThemeQuery = window.matchMedia('(prefers-color-scheme: dark)')
+const systemDark = ref(systemThemeQuery.matches)
+const darkTheme = computed(() =>
+  themePreference.value === 'system' ? systemDark.value : themePreference.value === 'dark',
+)
+const themeAction = computed(() => (darkTheme.value ? '切换到浅色主题' : '切换到深色主题'))
 const settingsOpen = ref(false)
 const editorRegistry = new EditorRegistry()
 const renderScheduler = new RenderScheduler()
@@ -119,7 +127,7 @@ const tabs = ref<DocumentTab[]>(
   })),
 )
 const editorTexts: Record<string, string> = {
-  readme: '# Markdown Studio\n\n在右侧编辑 Markdown 源码。\n',
+  readme: '# PaperLei\n\n在右侧编辑 Markdown 源码。\n',
   notes: '# Notes\n\n这是一个独立的文档草稿。\n',
 }
 for (const tab of tabs.value) {
@@ -156,25 +164,29 @@ const lastCommand = ref('')
 const dragging = ref(false)
 const navTabs: { id: NavTab; label: string }[] = [
   { id: 'files', label: '文件' },
-  { id: 'search', label: '搜索' },
-  { id: 'outline', label: '目录' },
+  { id: 'outline', label: '大纲' },
 ]
+const layoutCommands: Record<LayoutMode, CommandId> = {
+  split: 'view.split',
+  preview: 'view.preview',
+  source: 'view.source',
+}
 const fileEntries: FileEntry[] = [
   { id: 'readme', label: 'README.md', path: 'docs/README.md' },
   { id: 'readme-example', label: 'README.md', path: 'examples/README.md' },
   { id: 'notes', label: 'notes.md', path: 'docs/notes.md' },
   { id: 'missing', label: 'archive.md', path: 'docs/archive.md', state: 'missing' },
 ]
+const fileFolders = new Map<string, FileEntry[]>()
+for (const file of fileEntries) {
+  const folder = file.path.slice(0, file.path.lastIndexOf('/'))
+  const entries = fileFolders.get(folder) ?? []
+  entries.push(file)
+  fileFolders.set(folder, entries)
+}
+const collapsedFolders = ref(new Set<string>())
 const recentFiles = ref([...persisted.recent])
 const favoriteFiles = ref([...persisted.favorites])
-const duplicateNames = computed(
-  () =>
-    new Set(
-      fileEntries
-        .map((file) => file.label)
-        .filter((label, _, all) => all.filter((item) => item === label).length > 1),
-    ),
-)
 const hasDocument = computed(() => activeTab.value !== null)
 const activeDocument = computed(() => tabs.value.find((tab) => tab.id === activeTab.value))
 const saveStatus = computed(() => {
@@ -597,13 +609,8 @@ function setThemePreference(theme: ThemePreference) {
   settingsStore.setTheme(theme)
 }
 
-function cycleTheme() {
-  const next: Record<ThemePreference, ThemePreference> = {
-    system: 'light',
-    light: 'dark',
-    dark: 'system',
-  }
-  setThemePreference(next[themePreference.value])
+function updateSystemTheme() {
+  systemDark.value = systemThemeQuery.matches
 }
 
 function captureWindowState() {
@@ -684,7 +691,7 @@ function dispatchCommand(id: CommandId) {
       lastCommand.value = scrollSync.value ? '开启滚动同步' : '关闭滚动同步'
       break
     case 'view.theme':
-      cycleTheme()
+      setThemePreference(darkTheme.value ? 'light' : 'dark')
       break
     case 'tools.settings':
       settingsOpen.value = true
@@ -887,6 +894,11 @@ function openFile(file: FileEntry) {
   if (!recentFiles.value.includes(file.path)) recentFiles.value.unshift(file.path)
 }
 
+function toggleFolder(folder: string) {
+  if (collapsedFolders.value.has(folder)) collapsedFolders.value.delete(folder)
+  else collapsedFolders.value.add(folder)
+}
+
 function onNavTabKeydown(event: KeyboardEvent, tabIndex: number) {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
   const next =
@@ -896,9 +908,7 @@ function onNavTabKeydown(event: KeyboardEvent, tabIndex: number) {
         ? navTabs.length - 1
         : (tabIndex + (event.key === 'ArrowRight' ? 1 : -1) + navTabs.length) % navTabs.length
   activeNav.value = navTabs[next]!.id
-  nextTick(() =>
-    document.querySelector<HTMLElement>(`[data-nav-tab="${activeNav.value}"]`)?.focus(),
-  )
+  nextTick(() => document.getElementById(`nav-tab-${activeNav.value}`)?.focus())
   event.preventDefault()
 }
 
@@ -1017,6 +1027,7 @@ async function verifyOpenDocuments() {
 }
 onMounted(() => {
   updateViewport()
+  systemThemeQuery.addEventListener('change', updateSystemTheme)
   window.addEventListener('resize', updateViewport)
   window.addEventListener('pointermove', onPointerMove)
   window.addEventListener('pointerup', stopResize)
@@ -1038,6 +1049,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  systemThemeQuery.removeEventListener('change', updateSystemTheme)
   window.removeEventListener('resize', updateViewport)
   window.removeEventListener('focus', verifyOpenDocuments)
   window.removeEventListener('pointermove', onPointerMove)
@@ -1068,10 +1080,9 @@ onBeforeUnmount(() => {
     class="app-shell"
     :class="{ 'nav-collapsed': navCollapsed, 'is-dragging': dragging, 'is-narrow': isNarrow }"
     :style="shellStyle"
-    aria-labelledby="app-title"
+    aria-label="PaperLei"
   >
     <header class="app-toolbar">
-      <h1 id="app-title" class="app-brand">Markdown Studio</h1>
       <nav class="command-bar" aria-label="应用菜单">
         <div v-for="menu in commandMenus" :key="menu.id" class="command-menu">
           <button
@@ -1107,126 +1118,158 @@ onBeforeUnmount(() => {
         </div>
       </nav>
       <div class="toolbar-actions">
-        <UiButton aria-label="切换导航栏" @click="dispatchCommand('view.navigation')">{{
-          navCollapsed ? '显示导航' : '隐藏导航'
-        }}</UiButton>
-        <UiButton
-          :disabled="
-            !commandEnabled(commands.find((command) => command.id === 'file.save')!) ||
-            activeDocument?.readOnly
-          "
-          @click="dispatchCommand('file.save')"
-          >保存</UiButton
-        >
-        <UiButton
-          :disabled="!commandEnabled(commands.find((command) => command.id === 'file.export')!)"
-          @click="dispatchCommand('file.export')"
-          >导出</UiButton
-        >
-        <div class="layout-switcher" role="group" aria-label="文档布局">
-          <button
-            type="button"
-            :aria-pressed="layoutMode === 'split'"
-            @click="dispatchCommand('view.split')"
+        <div class="layout-switcher">
+          <select
+            aria-label="文档布局"
+            :value="layoutMode"
+            @change="
+              dispatchCommand(
+                layoutCommands[($event.target as HTMLSelectElement).value as LayoutMode],
+              )
+            "
           >
-            双栏
-          </button>
-          <button
-            type="button"
-            :aria-pressed="layoutMode === 'preview'"
-            @click="dispatchCommand('view.preview')"
-          >
-            预览
-          </button>
-          <button
-            type="button"
-            :aria-pressed="layoutMode === 'source'"
-            @click="dispatchCommand('view.source')"
-          >
-            源码
-          </button>
+            <option value="split">双栏</option>
+            <option value="preview">仅预览</option>
+            <option value="source">仅源码</option>
+          </select>
+          <UiIcon name="chevron" />
         </div>
-        <UiButton aria-label="当前主题" @click="dispatchCommand('view.theme')">主题</UiButton>
-        <UiButton aria-label="打开设置" @click="dispatchCommand('tools.settings')">设置</UiButton>
+        <UiTooltip :text="navCollapsed ? '显示导航栏' : '隐藏导航栏'">
+          <UiButton
+            aria-label="切换导航栏"
+            aria-controls="workbench-navigation"
+            :aria-expanded="!navCollapsed"
+            @click="dispatchCommand('view.navigation')"
+            ><UiIcon name="navigation"
+          /></UiButton>
+        </UiTooltip>
+        <UiTooltip text="保存">
+          <UiButton
+            aria-label="保存"
+            :disabled="
+              !commandEnabled(commands.find((command) => command.id === 'file.save')!) ||
+              activeDocument?.readOnly
+            "
+            @click="dispatchCommand('file.save')"
+            ><UiIcon name="save"
+          /></UiButton>
+        </UiTooltip>
+        <UiTooltip text="导出">
+          <UiButton
+            aria-label="导出"
+            :disabled="!commandEnabled(commands.find((command) => command.id === 'file.export')!)"
+            @click="dispatchCommand('file.export')"
+            ><UiIcon name="export"
+          /></UiButton>
+        </UiTooltip>
+        <UiTooltip :text="themeAction">
+          <UiButton
+            class="theme-toggle"
+            :class="{ 'is-dark': darkTheme }"
+            :aria-label="themeAction"
+            @click="dispatchCommand('view.theme')"
+          >
+            <UiIcon class="theme-moon" name="moon" />
+            <UiIcon class="theme-sun" name="sun" />
+          </UiButton>
+        </UiTooltip>
+        <UiTooltip text="打开设置">
+          <UiButton aria-label="打开设置" @click="dispatchCommand('tools.settings')"
+            ><UiIcon name="settings"
+          /></UiButton>
+        </UiTooltip>
       </div>
     </header>
 
-    <aside class="app-nav" aria-label="工作区导航">
-      <div class="workspace-heading">
-        <strong>本地 Markdown 工作台</strong
-        ><button type="button" aria-label="更多工作区操作">…</button>
-      </div>
+    <aside id="workbench-navigation" class="app-nav" aria-label="工作区导航">
       <div class="nav-tabs" role="tablist" aria-label="导航页签">
         <button
           v-for="(tab, tabIndex) in navTabs"
+          :id="`nav-tab-${tab.id}`"
           :key="tab.id"
-          :data-nav-tab="tab.id"
           type="button"
           role="tab"
+          :aria-controls="`nav-panel-${tab.id}`"
           :tabindex="activeNav === tab.id ? 0 : -1"
           :aria-selected="activeNav === tab.id"
           :class="{ selected: activeNav === tab.id }"
-          @click="activeNav = tab.id as NavTab"
+          @click="activeNav = tab.id"
           @keydown="onNavTabKeydown($event, tabIndex)"
         >
           {{ tab.label }}
         </button>
       </div>
-      <section class="nav-content" :aria-label="`${activeNav}内容`">
-        <template v-if="activeNav === 'files'">
-          <div class="nav-section-title">文件</div>
+      <section
+        v-show="activeNav === 'files'"
+        id="nav-panel-files"
+        class="nav-content"
+        role="tabpanel"
+        aria-labelledby="nav-tab-files"
+      >
+        <div v-for="[folder, files] in fileFolders" :key="folder" class="file-folder">
           <button
-            v-for="file in fileEntries"
-            :key="file.id"
-            class="file-entry"
-            :class="{ selected: activeTab === file.id, missing: file.state === 'missing' }"
+            class="folder-entry"
             type="button"
-            :aria-label="`${file.label} ${file.path}`"
-            @click="openFile(file)"
+            :aria-expanded="!collapsedFolders.has(folder)"
+            @click="toggleFolder(folder)"
           >
-            <span>{{ file.label }}</span><small v-if="duplicateNames.has(file.label)">{{
-              file.path
-            }}</small>
-            <em v-if="file.state === 'missing'">文件不存在</em>
+            <UiIcon name="folder" /><span>{{ folder }}</span
+            ><UiIcon name="chevron" />
           </button>
-          <div class="nav-section-title secondary">最近打开</div>
-          <button
-            v-for="path in recentFiles"
-            :key="path"
-            class="nav-record"
-            type="button"
-            @click="lastCommand = `最近打开：${path}`"
-          >
-            {{ path }}
-          </button>
-          <div class="nav-section-title secondary">收藏</div>
-          <button
-            v-for="path in favoriteFiles"
-            :key="path"
-            class="nav-record"
-            type="button"
-            @click="lastCommand = `收藏：${path}`"
-          >
-            {{ path }}
-          </button>
-        </template>
-        <template v-else-if="activeNav === 'search'">
-          <label class="nav-search"
-            >搜索文件或内容<input type="search" placeholder="输入关键词"
-          /></label>
-          <p class="nav-empty">暂无搜索结果</p>
-        </template>
-        <template v-else>
-          <p v-if="!activeTab" class="nav-empty">打开文档后显示目录</p>
-          <button
-            v-else
-            class="outline-entry"
-            type="button"
-            @click="lastCommand = '已定位到 Markdown Studio'"
-          >
-            Markdown Studio
-          </button>
-        </template>
+          <div v-show="!collapsedFolders.has(folder)">
+            <button
+              v-for="file in files"
+              :key="file.id"
+              class="file-entry"
+              :class="{ selected: activeTab === file.id, missing: file.state === 'missing' }"
+              type="button"
+              :aria-label="`${file.label} ${file.path}`"
+              :title="file.path"
+              @click="openFile(file)"
+            >
+              <UiIcon name="file" />
+              <span class="file-entry-text">{{ file.label }}</span>
+              <em v-if="file.state === 'missing'">文件不存在</em>
+            </button>
+          </div>
+        </div>
+        <div class="nav-section-title secondary"><UiIcon name="history" />最近打开</div>
+        <button
+          v-for="path in recentFiles"
+          :key="path"
+          class="nav-record"
+          type="button"
+          @click="lastCommand = `最近打开：${path}`"
+        >
+          <UiIcon name="file" /><span>{{ path }}</span>
+        </button>
+        <div class="nav-section-title secondary"><UiIcon name="star" />收藏</div>
+        <button
+          v-for="path in favoriteFiles"
+          :key="path"
+          class="nav-record"
+          type="button"
+          @click="lastCommand = `收藏：${path}`"
+        >
+          <UiIcon name="file" /><span>{{ path }}</span>
+        </button>
+      </section>
+      <section
+        v-show="activeNav === 'outline'"
+        id="nav-panel-outline"
+        class="nav-content"
+        role="tabpanel"
+        aria-labelledby="nav-tab-outline"
+      >
+        <p v-if="!activeTab" class="nav-empty">打开文档后显示大纲</p>
+        <button
+          v-else
+          class="outline-entry"
+          type="button"
+          @click="lastCommand = '已定位到 PaperLei'"
+        >
+          PaperLei
+        </button>
       </section>
       <div
         class="nav-resizer"
@@ -1393,7 +1436,7 @@ onBeforeUnmount(() => {
         />
       </section>
       <section v-if="!activeTab" class="empty-document" aria-label="欢迎页">
-        <h2>开始使用 Markdown Studio</h2>
+        <h2>开始使用 PaperLei</h2>
         <p>打开文件、新建文档，或从最近打开中继续。</p>
         <div class="empty-actions">
           <UiButton variant="primary" @click="dispatchCommand('file.new')">新建文档</UiButton

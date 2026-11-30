@@ -97,7 +97,7 @@ export const commands: CommandDefinition[] = [
   { id: 'view.preview', menu: 'view', label: '仅预览' },
   { id: 'view.source', menu: 'view', label: '仅源码' },
   { id: 'view.navigation', menu: 'view', label: '导航', shortcut: 'Ctrl+B' },
-  { id: 'view.outline', menu: 'view', label: '目录' },
+  { id: 'view.outline', menu: 'view', label: '大纲' },
   { id: 'view.scrollSync', menu: 'view', label: '滚动同步' },
   { id: 'view.theme', menu: 'view', label: '主题' },
   { id: 'view.focus', menu: 'view', label: '专注', shortcut: 'F8' },

@@ -1,4 +1,4 @@
-# Markdown Studio（paper-lei）
+# PaperLei
 
 面向 Windows 的本地 Markdown 工作台。当前是开发版，功能和验收进度见 [任务清单](docs/task-list.md)。不上传文档，不从 CDN 加载应用脚本。
 

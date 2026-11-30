@@ -11,7 +11,7 @@ test('renders a CodeMirror markdown editor with line numbers and wrapping', asyn
   await expect(page.locator('.cm-content')).toHaveAttribute('contenteditable', 'true')
   await expect(page.locator('.cm-gutters')).toBeVisible()
   await expect(page.locator('.cm-lineNumbers')).toBeVisible()
-  await expect(page.locator('.cm-content')).toContainText('Markdown Studio')
+  await expect(page.locator('.cm-content')).toContainText('PaperLei')
 })
 
 test('keeps each document text and dirty marker independent across tab switches', async ({

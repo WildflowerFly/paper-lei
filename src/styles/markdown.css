@@ -51,6 +51,15 @@ html {
   overflow-anchor: none;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  html,
+  body {
+    transition:
+      background-color 200ms ease,
+      color 200ms ease;
+  }
+}
+
 body {
   color: var(--md-text);
   font:
