@@ -37,7 +37,7 @@ mod tests {
         let mut resources = ResourceTokens::default();
         let document = Uuid::new_v4();
         let token = resources
-            .issue(document, include_bytes!("../../icons/icon.png").to_vec())
+            .issue(document, include_bytes!("../icons/icon.png").to_vec())
             .unwrap();
         assert!(resources.read(Uuid::new_v4(), token).is_none());
         assert!(resources.read(document, Uuid::new_v4()).is_none());

@@ -38,6 +38,17 @@ export interface EntryInspection {
   identity: FileIdentity
 }
 
+export interface FolderEntry {
+  name: string
+  isDirectory: boolean
+}
+
+export interface OpenFolder {
+  token: AuthorizationToken
+  name: string
+  entries: FolderEntry[]
+}
+
 export type LineEnding = 'lf' | 'cr_lf' | 'cr'
 
 export interface TextMetadata {
@@ -55,6 +66,11 @@ export interface OpenDocument {
   metadata: TextMetadata
   readOnly: boolean
   diskVersion: DiskVersion
+}
+
+export interface LaunchResult {
+  documents: OpenDocument[]
+  errors: IpcError[]
 }
 
 export interface DiskVersion {
@@ -96,8 +112,29 @@ export function createFileIpc(invoke: TauriInvoke) {
     chooseAndOpenDocuments(): Promise<OpenDocument[]> {
       return invoke<OpenDocument[]>('choose_and_open_documents')
     },
+    openLaunchDocuments(): Promise<LaunchResult> {
+      return invoke<LaunchResult>('open_launch_documents')
+    },
+    chooseAndOpenFolder(): Promise<OpenFolder | null> {
+      return invoke<OpenFolder | null>('choose_and_open_folder')
+    },
+    openDocumentFolder(token: AuthorizationToken): Promise<OpenFolder> {
+      return invoke<OpenFolder>('open_document_folder', { token })
+    },
+    listFolder(token: AuthorizationToken, relativePath: string): Promise<FolderEntry[]> {
+      return invoke<FolderEntry[]>('list_folder', { token, relativePath })
+    },
+    openFolderDocument(token: AuthorizationToken, relativePath: string): Promise<OpenDocument> {
+      return invoke<OpenDocument>('open_folder_document', { token, relativePath })
+    },
+    exportDocument(name: string, html: string): Promise<string | null> {
+      return invoke<string | null>('export_document', { name, html })
+    },
     openDocument(token: AuthorizationToken): Promise<OpenDocument> {
       return invoke<OpenDocument>('open_document', { token })
+    },
+    reopenRememberedDocument(displayPath: string): Promise<OpenDocument> {
+      return invoke<OpenDocument>('reopen_remembered_document', { displayPath })
     },
     readLatestDocument(token: AuthorizationToken): Promise<OpenDocument> {
       return invoke<OpenDocument>('read_latest_document', { token })

@@ -57,4 +57,12 @@ describe('file IPC contract', () => {
       expectedDiskVersion: diskVersion,
     })
   })
+
+  it('reads only the native launch arguments without passing a path from the renderer', async () => {
+    const result = { documents: [], errors: [] }
+    const invoke = vi.fn().mockResolvedValue(result)
+
+    await expect(createFileIpc(invoke).openLaunchDocuments()).resolves.toEqual(result)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_launch_documents')
+  })
 })

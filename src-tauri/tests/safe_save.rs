@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use markdown_studio::prototypes::safe_save::{
+use markdown_studio::documents::safe_save::{
     Phase, recycle, recycle_with, replace, save_with_hook, snapshot,
 };
 use std::{fs, io, os::windows::fs::OpenOptionsExt, process::Command};

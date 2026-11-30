@@ -3,8 +3,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, SystemTime},
@@ -110,9 +110,7 @@ fn file_identity(path: &Path, _metadata: &fs::Metadata) -> Option<String> {
     }
     Some(format!(
         "{}:{}:{}",
-        information.dwVolumeSerialNumber,
-        information.nFileIndexHigh,
-        information.nFileIndexLow
+        information.dwVolumeSerialNumber, information.nFileIndexHigh, information.nFileIndexLow
     ))
 }
 
@@ -124,5 +122,9 @@ fn file_identity(_path: &Path, metadata: &fs::Metadata) -> Option<String> {
 
 #[cfg(not(any(unix, windows)))]
 fn file_identity(_path: &Path, metadata: &fs::Metadata) -> Option<String> {
-    Some(format!("{}:{}", metadata.len(), metadata.created().ok()?.elapsed().ok()?.as_nanos()))
+    Some(format!(
+        "{}:{}",
+        metadata.len(),
+        metadata.created().ok()?.elapsed().ok()?.as_nanos()
+    ))
 }

@@ -8,6 +8,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const DOCUMENT_HISTORY_LIMIT: usize = 200;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskVersion {
@@ -120,6 +122,21 @@ pub struct EntryInspection {
     pub name: String,
     pub is_directory: bool,
     pub identity: FileIdentity,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderEntry {
+    pub name: String,
+    pub is_directory: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFolder {
+    pub token: AuthorizationToken,
+    pub name: String,
+    pub entries: Vec<FolderEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +266,7 @@ pub struct FileIdentity {
 enum GrantKind {
     File,
     Directory,
+    DocumentFolder,
 }
 
 #[derive(Clone, Debug)]
@@ -261,22 +279,225 @@ struct Grant {
 #[derive(Default)]
 pub struct AuthorizationRegistry {
     grants: HashMap<AuthorizationToken, Grant>,
+    document_history: Vec<PathBuf>,
+    history_file: Option<PathBuf>,
 }
 
 impl AuthorizationRegistry {
+    pub fn with_document_history(history_file: PathBuf) -> Self {
+        let mut document_history: Vec<PathBuf> = fs::read(&history_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        document_history.retain(|path| path.is_absolute() && is_markdown(path));
+        document_history.truncate(DOCUMENT_HISTORY_LIMIT);
+        Self {
+            document_history,
+            history_file: Some(history_file),
+            ..Self::default()
+        }
+    }
+
+    pub fn remember_document(&mut self, token: AuthorizationToken) {
+        let Ok(path) = self.document_path(token) else {
+            return;
+        };
+        if self.document_history.first() == Some(&path) {
+            return;
+        }
+        self.document_history.retain(|record| *record != path);
+        self.document_history.insert(0, path);
+        self.document_history.truncate(DOCUMENT_HISTORY_LIMIT);
+        let _ = self.persist_document_history();
+    }
+
+    fn persist_document_history(&self) -> std::io::Result<()> {
+        let Some((history_file, parent)) = self
+            .history_file
+            .as_ref()
+            .and_then(|path| path.parent().map(|parent| (path, parent)))
+        else {
+            return Ok(());
+        };
+        fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut temporary, &self.document_history)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(history_file)?;
+        Ok(())
+    }
+
+    pub fn reopen_remembered_document(
+        &mut self,
+        display_path: &str,
+    ) -> Result<OpenDocument, IpcError> {
+        let path = self
+            .document_history
+            .iter()
+            .find(|path| document_record_path(path) == display_path)
+            .ok_or_else(|| IpcError::new(ErrorCode::InvalidToken, "此历史记录尚未授权"))?;
+        let entry = open_entry(path).map_err(IpcError::from_io)?;
+        if entry.canonical_path != *path {
+            return Err(IpcError::new(ErrorCode::PathOutOfScope, "文档路径已更改"));
+        }
+        let token = self.authorize_entry(entry, GrantKind::File)?;
+        let document = self.read_document(token)?;
+        self.remember_document(token);
+        Ok(document)
+    }
+
     pub fn authorize_file(&mut self, path: &Path) -> Result<AuthorizationToken, IpcError> {
         self.authorize(path, GrantKind::File)
+    }
+
+    pub fn open_selected_document(&mut self, path: &Path) -> Result<OpenDocument, IpcError> {
+        let token = self.authorize_file(path)?;
+        let document = self.read_document(token)?;
+        self.remember_document(token);
+        Ok(document)
     }
 
     pub fn authorize_directory(&mut self, path: &Path) -> Result<AuthorizationToken, IpcError> {
         self.authorize(path, GrantKind::Directory)
     }
 
+    pub fn open_folder(&mut self, path: &Path) -> Result<OpenFolder, IpcError> {
+        let token = self.authorize_directory(path)?;
+        self.folder_snapshot(token, path).inspect_err(|_| {
+            self.revoke(token);
+        })
+    }
+
+    pub fn open_document_folder(
+        &mut self,
+        token: AuthorizationToken,
+    ) -> Result<OpenFolder, IpcError> {
+        let path = self.document_path(token)?;
+        let parent = path.parent().ok_or_else(invalid_folder_entry)?;
+        let entry = open_entry(parent).map_err(IpcError::from_io)?;
+        if entry.canonical_path != parent {
+            return Err(invalid_folder_entry());
+        }
+        self.inspect(token, "")?;
+        let folder = self.authorize_entry(entry, GrantKind::DocumentFolder)?;
+        self.folder_snapshot(folder, parent)
+    }
+
+    fn folder_snapshot(
+        &self,
+        token: AuthorizationToken,
+        path: &Path,
+    ) -> Result<OpenFolder, IpcError> {
+        Ok(OpenFolder {
+            token,
+            name: path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            entries: self.list_folder(token, "")?,
+        })
+    }
+
+    pub fn list_folder(
+        &self,
+        token: AuthorizationToken,
+        relative_path: &str,
+    ) -> Result<Vec<FolderEntry>, IpcError> {
+        let (folder, kind) = self.folder_entry(token, relative_path)?;
+        if !folder.is_directory {
+            return Err(invalid_folder_entry());
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(folder.canonical_path).map_err(IpcError::from_io)? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with('.') || validate_name(name).is_err() {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_link(&metadata)
+                || !(metadata.is_dir() && matches!(kind, GrantKind::Directory)
+                    || metadata.is_file() && is_markdown(Path::new(name)))
+            {
+                continue;
+            }
+            entries.push(FolderEntry {
+                name: name.to_owned(),
+                is_directory: metadata.is_dir(),
+            });
+        }
+        entries.sort_by_cached_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
+        Ok(entries)
+    }
+
+    pub fn open_folder_document(
+        &mut self,
+        token: AuthorizationToken,
+        relative_path: &str,
+    ) -> Result<OpenDocument, IpcError> {
+        let (entry, _) = self.folder_entry(token, relative_path)?;
+        let file = self.authorize_entry(entry, GrantKind::File)?;
+        self.read_document(file)
+    }
+
+    fn folder_entry(
+        &self,
+        token: AuthorizationToken,
+        relative_path: &str,
+    ) -> Result<(OpenEntry, &GrantKind), IpcError> {
+        let grant = self.grants.get(&token).ok_or_else(|| {
+            IpcError::new(ErrorCode::InvalidToken, "Authorization token is invalid")
+        })?;
+        if matches!(grant.kind, GrantKind::File) {
+            return Err(invalid_folder_entry());
+        }
+        let root = open_entry(&grant.canonical_path).map_err(IpcError::from_io)?;
+        if root.canonical_path != grant.canonical_path || root.identity != grant.identity {
+            return Err(invalid_folder_entry());
+        }
+        let document_folder = matches!(grant.kind, GrantKind::DocumentFolder);
+        if document_folder && !relative_path.is_empty() {
+            validate_name(relative_path)?;
+            if relative_path.starts_with('.') || !is_markdown(Path::new(relative_path)) {
+                return Err(invalid_folder_entry());
+            }
+        }
+        let mut path = root.canonical_path.clone();
+        for component in validate_relative_path(relative_path)?.components() {
+            path.push(component.as_os_str());
+            let metadata = fs::symlink_metadata(&path).map_err(IpcError::from_io)?;
+            if is_link(&metadata) || document_folder && !metadata.is_file() {
+                return Err(invalid_folder_entry());
+            }
+        }
+        let entry = open_entry(&path).map_err(IpcError::from_io)?;
+        if !entry.canonical_path.starts_with(&root.canonical_path)
+            || (document_folder
+                && !relative_path.is_empty()
+                && entry.canonical_path.parent() != Some(root.canonical_path.as_path()))
+        {
+            return Err(invalid_folder_entry());
+        }
+        Ok((entry, &grant.kind))
+    }
+
     fn authorize(&mut self, path: &Path, kind: GrantKind) -> Result<AuthorizationToken, IpcError> {
         validate_selected_path(path)?;
         let entry = open_entry(path).map_err(IpcError::from_io)?;
+        self.authorize_entry(entry, kind)
+    }
+
+    fn authorize_entry(
+        &mut self,
+        entry: OpenEntry,
+        kind: GrantKind,
+    ) -> Result<AuthorizationToken, IpcError> {
         match (&kind, entry.is_directory) {
-            (GrantKind::File, true) | (GrantKind::Directory, false) => {
+            (GrantKind::File, true) | (GrantKind::Directory | GrantKind::DocumentFolder, false) => {
                 return Err(IpcError::new(
                     ErrorCode::PathOutOfScope,
                     "The selected entry has an unexpected type",
@@ -284,28 +505,25 @@ impl AuthorizationRegistry {
             }
             _ => {}
         }
-        if matches!(kind, GrantKind::File) {
-            let extension = entry
-                .canonical_path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default();
-            if !extension.eq_ignore_ascii_case("md") && !extension.eq_ignore_ascii_case("markdown")
-            {
-                return Err(IpcError::new(
-                    ErrorCode::PathOutOfScope,
-                    "Only Markdown files can receive document access",
-                ));
-            }
+        if matches!(kind, GrantKind::File) && !is_markdown(&entry.canonical_path) {
+            return Err(IpcError::new(
+                ErrorCode::PathOutOfScope,
+                "Only Markdown files can receive document access",
+            ));
         }
-        let token = AuthorizationToken::new();
-        if matches!(kind, GrantKind::File)
-            && let Some((existing, _)) = self.grants.iter().find(|(_, grant)| {
-                grant.identity == entry.identity && matches!(grant.kind, GrantKind::File)
-            })
-        {
+        if let Some((existing, _)) = self.grants.iter().find(|(_, grant)| {
+            grant.identity == entry.identity
+                && match (&kind, &grant.kind) {
+                    (GrantKind::File, GrantKind::File) => true,
+                    (GrantKind::DocumentFolder, GrantKind::DocumentFolder) => {
+                        grant.canonical_path == entry.canonical_path
+                    }
+                    _ => false,
+                }
+        }) {
             return Ok(*existing);
         }
+        let token = AuthorizationToken::new();
         self.grants.insert(
             token,
             Grant {
@@ -342,6 +560,7 @@ impl AuthorizationRegistry {
                 ));
             }
             GrantKind::Directory => grant.canonical_path.join(relative),
+            GrantKind::DocumentFolder => return Err(invalid_folder_entry()),
         };
         let entry = open_entry(&target).map_err(IpcError::from_io)?;
         if !is_within(&grant.canonical_path, &entry.canonical_path) {
@@ -493,7 +712,7 @@ impl AuthorizationRegistry {
                 "The authorized file identity has changed",
             ));
         }
-        let (actual, _) = crate::prototypes::safe_save::snapshot(&grant.canonical_path)
+        let (actual, _) = super::safe_save::snapshot(&grant.canonical_path)
             .map_err(|error| map_save_io_error(error, "The file could not be inspected"))?;
         if &actual != expected {
             return Err(IpcError::new(
@@ -502,7 +721,7 @@ impl AuthorizationRegistry {
             ));
         }
         let encoded = encode_document(text, metadata);
-        let receipt = crate::prototypes::safe_save::save_with_hook(
+        let receipt = super::safe_save::save_with_hook(
             &grant.canonical_path,
             Some(expected),
             &encoded,
@@ -558,9 +777,8 @@ impl AuthorizationRegistry {
             ));
         }
         let encoded = encode_document(text, metadata);
-        let receipt =
-            crate::prototypes::safe_save::save_with_hook(&target, None, &encoded, |_| Ok(()))
-                .map_err(map_save_failure)?;
+        let receipt = super::safe_save::save_with_hook(&target, None, &encoded, |_| Ok(()))
+            .map_err(map_save_failure)?;
         let token = self.authorize_file(&target)?;
         let mut document = self.read_document(token)?;
         document.disk_version = receipt.version;
@@ -575,7 +793,7 @@ fn snapshot_document(
 ) -> Result<(DiskVersion, Vec<u8>), IpcError> {
     #[cfg(windows)]
     {
-        let (version, bytes) = crate::prototypes::safe_save::snapshot(path)
+        let (version, bytes) = super::safe_save::snapshot(path)
             .map_err(|error| map_save_io_error(error, "The file could not be read"))?;
         if disk_file_identity(&version.file_id)? != *identity {
             return Err(IpcError::new(
@@ -649,7 +867,7 @@ fn map_save_io_error(error: std::io::Error, message: &str) -> IpcError {
 }
 
 #[cfg(windows)]
-fn map_save_failure(failure: crate::prototypes::safe_save::SaveFailure) -> IpcError {
+fn map_save_failure(failure: super::safe_save::SaveFailure) -> IpcError {
     let code = match failure.code {
         "CONFLICT" => ErrorCode::Conflict,
         "CONFLICT_DURING_COMMIT" => ErrorCode::ConflictDuringCommit,
@@ -743,7 +961,7 @@ fn validate_relative_path(value: &str) -> Result<PathBuf, IpcError> {
     Ok(result)
 }
 
-fn validate_selected_path(path: &Path) -> Result<(), IpcError> {
+pub fn validate_selected_path(path: &Path) -> Result<(), IpcError> {
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\GLOBALROOT\") {
         return Err(IpcError::new(
@@ -751,10 +969,10 @@ fn validate_selected_path(path: &Path) -> Result<(), IpcError> {
             "Device paths are not supported",
         ));
     }
-    let mut components = path.components();
-    let _prefix = components.next();
-    for component in components {
-        if component.as_os_str().to_string_lossy().contains(':') {
+    for component in path.components() {
+        if !matches!(component, Component::Prefix(_))
+            && component.as_os_str().to_string_lossy().contains(':')
+        {
             return Err(IpcError::new(
                 ErrorCode::PathOutOfScope,
                 "Alternate data streams are not supported",
@@ -762,6 +980,46 @@ fn validate_selected_path(path: &Path) -> Result<(), IpcError> {
         }
     }
     Ok(())
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
+}
+
+fn document_record_path(path: &Path) -> String {
+    let display = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = display.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(drive) = display.strip_prefix(r"\\?\")
+            && matches!(drive.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+        {
+            return drive.to_owned();
+        }
+    }
+    display.into_owned()
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+fn invalid_folder_entry() -> IpcError {
+    IpcError::new(ErrorCode::PathOutOfScope, "无法访问所选工作区中的这条路径")
 }
 
 fn is_within(root: &Path, target: &Path) -> bool {
@@ -940,6 +1198,18 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), &junction).unwrap();
         let mut registry = AuthorizationRegistry::default();
         let token = registry.authorize_directory(root.path()).unwrap();
+        assert!(registry.list_folder(token, "").unwrap().is_empty());
+        assert_eq!(
+            registry.list_folder(token, "escape").unwrap_err().code,
+            ErrorCode::PathOutOfScope
+        );
+        assert_eq!(
+            registry
+                .open_folder_document(token, "escape/secret.md")
+                .unwrap_err()
+                .code,
+            ErrorCode::PathOutOfScope
+        );
         assert_eq!(
             registry
                 .inspect(token, "escape/secret.md")
@@ -948,6 +1218,130 @@ mod tests {
             ErrorCode::PathOutOfScope
         );
         assert!(registry.inspect(token, "escape").unwrap_err().code == ErrorCode::PathOutOfScope);
+    }
+
+    #[test]
+    fn workspace_lists_subfolders_and_opens_markdown_files_only() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("笔记")).unwrap();
+        fs::write(root.path().join("笔记/中文 文档.MARKDOWN"), "# 可编辑").unwrap();
+        fs::write(root.path().join("readme.md"), "# root").unwrap();
+        fs::write(root.path().join("notes.txt"), "ignored").unwrap();
+        let mut registry = AuthorizationRegistry::default();
+        let folder = registry.open_folder(root.path()).unwrap();
+        let names: Vec<_> = folder
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["笔记", "readme.md"]);
+        assert_eq!(
+            registry.list_folder(folder.token, "笔记").unwrap()[0].name,
+            "中文 文档.MARKDOWN"
+        );
+        let document = registry
+            .open_folder_document(folder.token, "笔记/中文 文档.MARKDOWN")
+            .unwrap();
+        assert_eq!(document.text, "# 可编辑");
+        assert_eq!(
+            registry.list_folder(document.token, "").unwrap_err().code,
+            ErrorCode::PathOutOfScope
+        );
+        assert_eq!(
+            registry
+                .open_folder_document(folder.token, "notes.txt")
+                .unwrap_err()
+                .code,
+            ErrorCode::PathOutOfScope
+        );
+        assert_eq!(
+            registry
+                .open_folder_document(folder.token, "../outside.md")
+                .unwrap_err()
+                .code,
+            ErrorCode::PathOutOfScope
+        );
+    }
+
+    #[test]
+    fn document_folder_lists_and_opens_only_immediate_markdown_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("子目录.md")).unwrap();
+        fs::write(root.path().join("子目录.md/嵌套.md"), "nested").unwrap();
+        fs::write(root.path().join(".hidden.md"), "hidden").unwrap();
+        fs::write(root.path().join("notes.txt"), "ignored").unwrap();
+        let current = root.path().join("README.MD");
+        fs::write(&current, "# current").unwrap();
+        fs::write(root.path().join("agenda.markdown"), "# agenda").unwrap();
+
+        let mut registry = AuthorizationRegistry::default();
+        let current_token = registry.authorize_file(&current).unwrap();
+        let folder = registry.open_document_folder(current_token).unwrap();
+        let names: Vec<_> = folder
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["agenda.markdown", "README.MD"]);
+        let sibling = registry
+            .open_folder_document(folder.token, "agenda.markdown")
+            .unwrap();
+        assert_eq!(sibling.text, "# agenda");
+        assert_eq!(
+            registry.open_document_folder(sibling.token).unwrap().token,
+            folder.token
+        );
+        assert!(registry.inspect(current_token, "agenda.markdown").is_err());
+        assert!(registry.open_document_folder(folder.token).is_err());
+        assert!(registry.list_folder(folder.token, "子目录.md").is_err());
+        for name in ["子目录.md/嵌套.md", "子目录.md", "notes.txt", ".hidden.md"] {
+            assert!(registry.open_folder_document(folder.token, name).is_err());
+        }
+    }
+
+    #[test]
+    fn only_native_history_authorizes_reopening_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("userdata/document-access-history.json");
+        let allowed = root.path().join("项目记录.MD");
+        let unrelated = root.path().join("unrelated.md");
+        fs::write(&allowed, "# 项目记录").unwrap();
+        fs::write(&unrelated, "not authorized").unwrap();
+        let allowed_path = document_record_path(&fs::canonicalize(&allowed).unwrap());
+        let unrelated_path = document_record_path(&fs::canonicalize(&unrelated).unwrap());
+
+        let mut first = AuthorizationRegistry::with_document_history(history.clone());
+        let token = first.authorize_file(&allowed).unwrap();
+        first.remember_document(token);
+        drop(first);
+
+        let mut restarted = AuthorizationRegistry::with_document_history(history);
+        assert_eq!(
+            restarted.read_document(token).unwrap_err().code,
+            ErrorCode::InvalidToken
+        );
+        assert_eq!(
+            restarted
+                .reopen_remembered_document(&allowed_path)
+                .unwrap()
+                .text,
+            "# 项目记录"
+        );
+        assert_eq!(
+            restarted
+                .reopen_remembered_document(&unrelated_path)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidToken
+        );
+        fs::remove_file(allowed).unwrap();
+        assert_eq!(
+            restarted
+                .reopen_remembered_document(&allowed_path)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
     }
 
     #[test]
@@ -1080,6 +1474,12 @@ mod tests {
         );
         assert_eq!(
             validate_selected_path(Path::new(r"C:\notes.md:secret"))
+                .unwrap_err()
+                .code,
+            ErrorCode::PathOutOfScope
+        );
+        assert_eq!(
+            validate_selected_path(Path::new("notes.md:secret.md"))
                 .unwrap_err()
                 .code,
             ErrorCode::PathOutOfScope
