@@ -1,9 +1,10 @@
 import { expect, test } from '@playwright/test'
+import { openSampleDocuments } from './sample-documents'
 
 test('shows asynchronous Unicode statistics, cursor position and dirty state', async ({
   page,
 }, info) => {
-  await page.goto('/')
+  await openSampleDocuments(page)
   const editor = page.locator('.cm-content')
   await editor.click()
   await page.keyboard.press('Control+A')
@@ -19,7 +20,7 @@ test('shows asynchronous Unicode statistics, cursor position and dirty state', a
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await page.screenshot({ path: info.outputPath('dark.png'), animations: 'disabled' })
   await page.getByRole('tab', { name: /notes\.md/ }).click()
-  await expect(page.locator('.status-document')).toContainText('notes.md · 未保存')
+  await expect(page.locator('.status-document')).toContainText('notes.md · 已保存')
   await expect(page.locator('.status-bar')).toContainText('行 1，列 1')
   await expect
     .poll(async () => page.locator('.status-bar').innerText())
@@ -27,7 +28,7 @@ test('shows asynchronous Unicode statistics, cursor position and dirty state', a
 })
 
 test('drops stale statistics after rapid edits', async ({ page }) => {
-  await page.goto('/')
+  await openSampleDocuments(page)
   const editor = page.locator('.cm-content')
   await editor.click()
   await page.keyboard.press('Control+A')
@@ -40,6 +41,6 @@ test('drops stale statistics after rapid edits', async ({ page }) => {
 test('shows an empty untitled document as unsaved', async ({ page }) => {
   await page.goto('/')
   await page.keyboard.press('Control+N')
-  await expect(page.locator('.status-document')).toContainText('未命名 3 · 未保存')
+  await expect(page.locator('.status-document')).toContainText('未命名 1 · 未保存')
   await expect(page.locator('.status-statistics')).toHaveText('0 字 · 0 字符')
 })

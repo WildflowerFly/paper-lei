@@ -4,6 +4,9 @@ import UiButton from './components/ui/UiButton.vue'
 import UiDialog from './components/ui/UiDialog.vue'
 import UiIcon from './components/ui/UiIcon.vue'
 import UiTooltip from './components/ui/UiTooltip.vue'
+import DocumentTabItem from './features/workbench/DocumentTab.vue'
+import StackPagePeek from './features/workbench/StackPagePeek.vue'
+import WorkspaceTree from './features/documents/WorkspaceTree.vue'
 import MarkdownEditor from './features/editor/MarkdownEditor.vue'
 import {
   commandIsEnabled,
@@ -21,31 +24,42 @@ import {
   type ThemePreference,
 } from './features/workbench/settings'
 import { EditorRegistry } from './features/editor/editor-registry'
-import { createPreviewDocument } from './features/preview/render-safety'
+import { createPreviewFrameDocument } from './features/preview/render-safety'
 import {
   RenderScheduler,
+  type OutlineHeading,
   type RenderResult,
-  type SourceBlock,
 } from './features/preview/markdown-renderer'
 import { SourceMapService } from './features/preview/source-map'
 import { PreviewScroll } from './features/preview/preview-scroll'
-import { PreviewEditing, setFenceLanguage } from './features/preview/preview-editing'
+import { PreviewContent } from './features/preview/preview-content'
+import { MermaidPreview } from './features/preview/mermaid-preview'
+import { createDocumentExport } from './features/documents/document-export'
+import { fileDisplayPath, fileNameFromPath } from './features/documents/file-display-path'
+import { getStackLayout, stackSpineWidth } from './features/workbench/stack-layout'
 import { DocumentStatsScheduler, type DocumentStats } from './features/documents/document-stats'
 import { SaveCoordinator, type SaveStatus } from './features/documents/save-coordinator'
-import { createFileIpc, type OpenDocument, type TauriInvoke } from './platform/tauri/file-ipc'
+import {
+  createFileIpc,
+  type OpenDocument,
+  type OpenFolder,
+  type TauriInvoke,
+} from './platform/tauri/file-ipc'
 import {
   createConflictSession,
   diskVersionChanged,
   type ConflictSession,
 } from './features/documents/document-conflict'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { isolateHistory } from '@codemirror/commands'
 
 type NavTab = 'files' | 'outline'
 type FileEntry = {
   id: string
   label: string
   path: string
-  state?: 'ready' | 'missing' | 'loading' | 'error'
 }
 type DocumentTab = {
   id: string
@@ -65,8 +79,10 @@ const desktopInvoke = (
   }
 ).__TAURI_INTERNALS__?.invoke
 const fileIpc = desktopInvoke ? createFileIpc(desktopInvoke) : undefined
+const openingLaunchDocuments = ref(Boolean(fileIpc))
 
 const shell = useTemplateRef('shell')
+const documentDeck = useTemplateRef('documentDeck')
 const central = useTemplateRef('central')
 const settingsStore = useSettingsStore()
 settingsStore.hydrate()
@@ -86,19 +102,28 @@ const darkTheme = computed(() =>
   themePreference.value === 'system' ? systemDark.value : themePreference.value === 'dark',
 )
 const themeAction = computed(() => (darkTheme.value ? '切换到浅色主题' : '切换到深色主题'))
-const settingsOpen = ref(false)
+let themeTransition: ReturnType<typeof document.startViewTransition> | undefined
+let stackTransition: ReturnType<typeof document.startViewTransition> | undefined
+let stackSwitchSequence = 0
+const stackAnimating = ref(false)
+type StackMotion = 'layout' | 'forward' | 'backward'
+const stackMotion = ref<StackMotion>()
+let pendingStackChange: (() => void) | undefined
 const editorRegistry = new EditorRegistry()
 const renderScheduler = new RenderScheduler()
 const statsScheduler = new DocumentStatsScheduler()
 const sourceMapService = new SourceMapService()
 const previewScroll = new PreviewScroll(editorRegistry)
-const previewShell = createPreviewDocument('')
+const mermaidPreview = new MermaidPreview()
+const previewShell = createPreviewFrameDocument()
 const previewFrame = useTemplateRef('previewFrame')
+const secondPreviewFrame = useTemplateRef('secondPreviewFrame')
 const currentStats = ref<DocumentStats | undefined>()
 const statsPending = ref(false)
 const cursorPosition = ref({ line: 1, column: 1 })
 const saveStates = ref<Record<string, SaveStatus>>({})
 const saveErrors = ref<Record<string, string>>({})
+const savingAs = new Set<string>()
 const conflicts = ref<Record<string, ConflictSession | undefined>>({})
 const saveCoordinator = new SaveCoordinator((documentId, status, error) => {
   saveStates.value = { ...saveStates.value, [documentId]: status }
@@ -114,30 +139,53 @@ type PreviewResult = Pick<
   'documentId' | 'revision' | 'html' | 'blocks' | 'sourceProof'
 >
 let previewResult: PreviewResult | undefined
-const previewEditing = new PreviewEditing({
-  read(snapshot, block) {
-    return editablePreviewRange(snapshot, block)?.text
-  },
-  write(snapshot, block, mode, value) {
-    const range = editablePreviewRange(snapshot, block)
-    if (!range) return '源码已变化或文档只读。可复制草稿，取消后再编辑。'
-    if (mode === 'language') {
-      const firstLine = range.doc.line(block.fromLine + 1)
-      const updated = setFenceLanguage(firstLine.text, value)
-      if (updated === undefined) return '无法定位代码围栏。'
-      if (updated !== firstLine.text) {
-        editorRegistry.dispatch(snapshot.documentId, {
-          changes: { from: firstLine.from, to: firstLine.to, insert: updated },
-        })
-      }
-    } else if (value !== range.text) {
+let secondPreviewResult: PreviewResult | undefined
+const pagePreviews = ref(new Map<string, PreviewResult & { headings?: OutlineHeading[] }>())
+const outline = ref<OutlineHeading[]>([])
+const outlineReady = ref(false)
+const displayedOutline = computed<{ headings: OutlineHeading[]; ready: boolean }>((previous) =>
+  stackAnimating.value && previous
+    ? previous
+    : { headings: outline.value, ready: outlineReady.value },
+)
+const outlineBaseLevel = computed(() =>
+  displayedOutline.value.headings.reduce((level, heading) => Math.min(level, heading.level), 6),
+)
+function createPreviewContent() {
+  return new PreviewContent({
+    renderDiagram: (source, isCurrent) => mermaidPreview.render(source, isCurrent),
+    toggleTask(snapshot, block, checked) {
+      const session = editorRegistry.get(snapshot.documentId)
+      const column = block.taskColumn
+      if (
+        !session ||
+        column === undefined ||
+        (snapshot.documentId !== activeTab.value &&
+          snapshot.documentId !== secondDocument.value?.id) ||
+        session.revision !== snapshot.revision ||
+        session.state.readOnly ||
+        tabs.value.find((tab) => tab.id === snapshot.documentId)?.readOnly ||
+        block.fromLine < 0 ||
+        block.fromLine >= session.state.doc.lines
+      )
+        return false
+      const line = session.state.doc.line(block.fromLine + 1)
+      if (!/^\[[ xX]\]$/.test(line.text.slice(column - 1, column + 2))) return false
       editorRegistry.dispatch(snapshot.documentId, {
-        changes: { from: range.from, to: range.to, insert: value },
+        changes: {
+          from: line.from + column,
+          to: line.from + column + 1,
+          insert: checked ? 'x' : ' ',
+        },
+        annotations: isolateHistory.of('full'),
+        userEvent: 'input.preview.task',
       })
-    }
-  },
-  refresh: () => updatePreview(),
-})
+      return true
+    },
+  })
+}
+const previewContent = createPreviewContent()
+const secondPreviewContent = createPreviewContent()
 const stopEditorSubscription = editorRegistry.subscribe(({ id, dirty }) => {
   const tab = tabs.value.find((item) => item.id === id)
   if (tab) tab.modified = dirty
@@ -147,31 +195,21 @@ const stopEditorSubscription = editorRegistry.subscribe(({ id, dirty }) => {
     source: editorRegistry.getText(id),
   })
   scheduleStats(id)
-  scheduleDocumentSave(id)
 })
 const activeNav = ref<NavTab>('files')
-const activeTab = ref<string | null>(persisted.session.activeDocument)
-const initialTabs = persisted.session.tabs.length ? persisted.session.tabs : ['readme', 'notes']
-const tabs = ref<DocumentTab[]>(
-  initialTabs.map((id) => ({
-    id,
-    label: id === 'readme' ? 'README.md' : id === 'notes' ? 'notes.md' : `未命名 ${id}`,
-    modified: id.startsWith('untitled-') || id === 'notes',
-  })),
-)
+const fileEntries: FileEntry[] = [
+  { id: 'readme', label: 'README.md', path: 'docs/README.md' },
+  { id: 'readme-example', label: 'README.md', path: 'examples/README.md' },
+  { id: 'notes', label: 'notes.md', path: 'docs/notes.md' },
+]
+const activeTab = ref<string | null>(null)
+const tabs = ref<DocumentTab[]>([])
 const editorTexts: Record<string, string> = {
   readme: '# PaperLei\n\n在右侧编辑 Markdown 源码。\n',
   notes: '# Notes\n\n这是一个独立的文档草稿。\n',
 }
-for (const tab of tabs.value) {
-  const text = editorTexts[tab.id] ?? ''
-  editorRegistry.register(tab.id, text, tab.modified ? '' : text)
-}
 const stopCursorSubscription = editorRegistry.subscribeCursor((id) => {
   if (id === activeTab.value) cursorPosition.value = editorRegistry.cursorPosition(id)
-})
-const stopCompositionSubscription = editorRegistry.subscribeComposition((id, composing) => {
-  saveCoordinator.setComposing(id, composing)
 })
 const stopStatsSubscription = statsScheduler.subscribe((event) => {
   if (
@@ -183,34 +221,51 @@ const stopStatsSubscription = statsScheduler.subscribe((event) => {
   }
 })
 const stopRenderSubscription = renderScheduler.subscribe((result) => {
-  if (result.documentId !== activeTab.value) return
-  previewResult = {
+  const primary = result.documentId === activeTab.value
+  const secondary = result.documentId === secondDocument.value?.id
+  if (!tabs.value.some((tab) => tab.id === result.documentId)) return
+  const rendered = {
     documentId: result.documentId,
     revision: result.revision,
     blocks: result.blocks,
     sourceProof: result.sourceProof,
     html: renderScheduler.sanitize(result.html),
+    headings: result.headings,
   }
-  updatePreview()
+  pagePreviews.value.delete(result.documentId)
+  pagePreviews.value.set(result.documentId, rendered)
+  if (pagePreviews.value.size > 12)
+    pagePreviews.value.delete(pagePreviews.value.keys().next().value!)
+  if (primary) {
+    outline.value = result.headings ?? []
+    outlineReady.value = true
+    previewResult = rendered
+    updatePreview()
+  } else if (secondary) {
+    secondPreviewResult = rendered
+    updateSecondPreview()
+  }
 })
 const openMenu = ref<CommandMenu | null>(null)
+const commandBar = useTemplateRef('commandBar')
 const lastCommand = ref('')
+const workspaceFolder = ref<OpenFolder>()
+const documentFolder = ref<OpenFolder>()
+const documentFolderActivePath = ref<string>()
+const documentFolderMessage = ref('')
+const sidebarFolder = computed(() => workspaceFolder.value ?? documentFolder.value)
+let choosingFolder = false
+const exportBusy = ref(false)
 const dragging = ref(false)
 const navTabs: { id: NavTab; label: string }[] = [
   { id: 'files', label: '文件' },
   { id: 'outline', label: '大纲' },
 ]
-const layoutCommands: Record<LayoutMode, CommandId> = {
-  split: 'view.split',
-  preview: 'view.preview',
-  source: 'view.source',
-}
-const fileEntries: FileEntry[] = [
-  { id: 'readme', label: 'README.md', path: 'docs/README.md' },
-  { id: 'readme-example', label: 'README.md', path: 'examples/README.md' },
-  { id: 'notes', label: 'notes.md', path: 'docs/notes.md' },
-  { id: 'missing', label: 'archive.md', path: 'docs/archive.md', state: 'missing' },
-]
+const layouts = [
+  { mode: 'split', label: '双栏', command: 'view.split' },
+  { mode: 'preview', label: '仅预览', command: 'view.preview' },
+  { mode: 'source', label: '仅源码', command: 'view.source' },
+] as const
 const fileFolders = new Map<string, FileEntry[]>()
 for (const file of fileEntries) {
   const folder = file.path.slice(0, file.path.lastIndexOf('/'))
@@ -219,34 +274,146 @@ for (const file of fileEntries) {
   fileFolders.set(folder, entries)
 }
 const collapsedFolders = ref(new Set<string>())
-const recentFiles = ref([...persisted.recent])
-const favoriteFiles = ref([...persisted.favorites])
+const recentFiles = ref([...new Set(persisted.recent.map(fileDisplayPath))])
+const favoriteFiles = ref([...new Set(persisted.favorites.map(fileDisplayPath))])
+const knownFileTokens = new Map<string, OpenDocument['token']>()
+const historyAccessPath = ref<string>()
+const historyAccessDialogOpen = computed({
+  get: () => historyAccessPath.value !== undefined,
+  set: (open) => {
+    if (!open) historyAccessPath.value = undefined
+  },
+})
+const closeRequest = ref<{ kind: 'tab' | 'window'; ids: string[] }>()
+const closeBusy = ref(false)
+const closeError = ref('')
+const closeDialogOpen = computed({
+  get: () => Boolean(closeRequest.value),
+  set: (open) => {
+    if (!open && !closeBusy.value) {
+      closeRequest.value = undefined
+      closeError.value = ''
+    }
+  },
+})
+const closeDocuments = computed(() =>
+  tabs.value.filter((tab) => closeRequest.value?.ids.includes(tab.id) && tab.modified),
+)
 const hasDocument = computed(() => activeTab.value !== null)
 const activeDocument = computed(() => tabs.value.find((tab) => tab.id === activeTab.value))
+const sidebarTab = ref(activeTab.value)
+const sidebarDocument = computed(() => tabs.value.find((tab) => tab.id === sidebarTab.value))
+const activeFilePath = computed(() => activeDocument.value && tabFilePath(activeDocument.value))
+const sampleFolder = computed(() => {
+  const tab = sidebarDocument.value
+  const path = tab && tabFilePath(tab)
+  return !tab?.token && path ? path.slice(0, path.lastIndexOf('/')) : undefined
+})
+const isFavorite = computed(() =>
+  favoriteFiles.value.some((path) => samePath(path, activeFilePath.value)),
+)
+const displayedDocumentPath = computed(() => {
+  const tab = activeDocument.value
+  return tab && (activeFilePath.value ?? tab.label)
+})
+const documentPathParts = computed(
+  () => displayedDocumentPath.value?.split(/[\\/]+/).filter(Boolean) ?? [],
+)
+let nextUntitled = 1
 const saveStatus = computed(() => {
   const tab = activeDocument.value
   if (!tab) return ''
-  if (tab.id.startsWith('untitled-') && !tab.token) return '未保存'
-  if (tab.readOnly) return '只读'
   const status = saveStates.value[tab.id]
-  if (status === 'waiting') return '等待保存'
   if (status === 'saving') return '正在保存…'
   if (status === 'error') return '保存失败'
   if (status === 'conflict') return '文件冲突'
-  return tab.modified ? '待保存' : '已保存'
+  if (tab.readOnly) return '只读'
+  return tab.modified || (tab.id.startsWith('untitled-') && !tab.token) ? '未保存' : '已保存'
 })
 
 const isNarrow = computed(() => viewportWidth.value - navWidth.value < 640)
 const navCollapsed = computed(() => !navVisible.value || isNarrow.value)
+const stackedTabs = ref(false)
+const activeTabIndex = computed(() => tabs.value.findIndex((tab) => tab.id === activeTab.value))
+const stackLayout = computed(() =>
+  getStackLayout(
+    workspaceWidth.value,
+    tabs.value.length,
+    activeTabIndex.value,
+    layoutMode.value !== 'split',
+  ),
+)
+const secondDocument = computed(() =>
+  stackedTabs.value && stackLayout.value.secondary !== undefined
+    ? tabs.value[stackLayout.value.secondary]
+    : undefined,
+)
+const stackPeeks = computed(() => {
+  if (!stackedTabs.value) return []
+  const { startCandidate, endCandidate } = stackLayout.value
+  return [
+    { side: 'start', tab: tabs.value[startCandidate ?? -1] },
+    { side: 'end', tab: tabs.value[endCandidate ?? -1] },
+  ].flatMap(({ side, tab }) => (tab ? [{ side: side as 'start' | 'end', tab }] : []))
+})
+const focusedSource = ref<string>()
+const stackGroups = computed(() => {
+  const { first, end, startCandidate, endCandidate } = stackLayout.value
+  const groups = [
+    { slot: 'start', from: 0, to: startCandidate ?? first },
+    { slot: 'peek-start', from: startCandidate ?? first, to: first },
+    { slot: 'open', from: first, to: end },
+    { slot: 'peek-end', from: end, to: endCandidate === undefined ? end : end + 1 },
+    { slot: 'end', from: endCandidate === undefined ? end : end + 1, to: tabs.value.length },
+  ]
+  return groups
+    .filter(({ from, to }) => from < to)
+    .map(({ slot, from, to }) => ({ slot, offset: from, tabs: tabs.value.slice(from, to) }))
+})
+const primaryOnRight = computed(
+  () => secondDocument.value && stackLayout.value.first < activeTabIndex.value,
+)
+const stackGroupsRef = useTemplateRef<HTMLElement[]>('stackGroup')
+const workspaceWidth = computed(
+  () => viewportWidth.value - (navCollapsed.value ? 0 : navWidth.value),
+)
+const compactWorkbench = computed(
+  () =>
+    (stackedTabs.value ? stackLayout.value.contentWidth : workspaceWidth.value) < 648 ||
+    isNarrow.value,
+)
 const effectiveMode = computed<LayoutMode>(() => {
-  if (layoutMode.value === 'split') return isNarrow.value ? narrowPane.value : 'split'
+  if (layoutMode.value === 'split') return compactWorkbench.value ? narrowPane.value : 'split'
   return layoutMode.value
 })
-const previewPixels = computed(() => Math.round((centralWidth.value * previewRatio.value) / 100))
-const separatorMax = computed(() => Math.max(320, centralWidth.value - 320))
-const shellStyle = computed(() => ({ '--nav-width': `${navWidth.value}px` }))
-const centralStyle = computed(() => ({ '--preview-ratio': `${previewRatio.value}%` }))
-
+const documentStatus = computed(() => ({
+  label: activeDocument.value?.label,
+  saveStatus: saveStatus.value,
+  cursor: cursorPosition.value,
+  stats: currentStats.value,
+  pending: statsPending.value,
+  mode: effectiveMode.value,
+}))
+const displayedStatus = computed<typeof documentStatus.value>((previous) =>
+  stackAnimating.value && previous ? previous : documentStatus.value,
+)
+const splitWidth = computed(() => centralWidth.value - (stackedTabs.value ? stackSpineWidth : 0))
+const separatorMax = computed(() => Math.max(320, splitWidth.value - 328))
+const previewPixels = computed(() =>
+  Math.min(
+    separatorMax.value,
+    Math.max(320, Math.round((splitWidth.value * previewRatio.value) / 100)),
+  ),
+)
+const shellStyle = computed(() => ({
+  '--nav-width': `${navWidth.value}px`,
+  '--preview-share': previewRatio.value / 100,
+  '--stack-spine-width': `${stackSpineWidth}px`,
+  '--stack-start-width': `${stackedTabs.value ? stackLayout.value.startWidth : 0}px`,
+  '--stack-end-width': `${stackedTabs.value ? stackLayout.value.endWidth : 0}px`,
+  '--stack-start-peek': `${stackedTabs.value && stackLayout.value.startPeek ? stackLayout.value.startPeek + stackSpineWidth : 0}px`,
+  '--stack-end-peek': `${stackedTabs.value && stackLayout.value.endPeek ? stackLayout.value.endPeek + stackSpineWidth : 0}px`,
+}))
 applyTheme(themePreference.value)
 
 function updateViewport() {
@@ -254,11 +421,125 @@ function updateViewport() {
 }
 
 function scheduleActiveRender() {
-  if (!activeTab.value) return
+  if (activeTab.value) scheduleDocumentRender(activeTab.value)
+}
+
+function scheduleDocumentRender(id: string) {
   renderScheduler.schedule({
-    documentId: activeTab.value,
-    revision: editorRegistry.get(activeTab.value)?.revision ?? 0,
-    source: editorRegistry.getText(activeTab.value),
+    documentId: id,
+    revision: editorRegistry.get(id)?.revision ?? 0,
+    source: editorRegistry.getText(id),
+  })
+}
+
+function cachedPreview(id?: string) {
+  if (!id) return undefined
+  const result = pagePreviews.value.get(id)
+  return result?.revision === editorRegistry.get(id)?.revision ? result : undefined
+}
+
+function stackPageName(id: string, part: 'preview' | 'source' | 'spine' | 'path') {
+  return stackMotion.value ? `stack-${part}-${id}` : undefined
+}
+
+function changeStack(id: string | null = null) {
+  if (stackAnimating.value) {
+    pendingStackChange = () => changeStack(id)
+    return
+  }
+  const nextIndex =
+    id === null ? activeTabIndex.value : tabs.value.findIndex((tab) => tab.id === id)
+  if (nextIndex < 0 || (id !== null && (!stackedTabs.value || id === activeTab.value))) return
+  const direction =
+    id === null ? 'layout' : nextIndex > activeTabIndex.value ? 'forward' : 'backward'
+  const change = () => {
+    if (id === null) stackedTabs.value = !stackedTabs.value
+    else activeTab.value = id
+  }
+  const deck = documentDeck.value as
+    | (HTMLElement & {
+        startViewTransition?: Document['startViewTransition']
+      })
+    | null
+  if (
+    themeTransition ||
+    !deck?.startViewTransition ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    change()
+    if (id !== null) focusDocumentTab(id)
+    return
+  }
+  const sequence = ++stackSwitchSequence
+  stackAnimating.value = true
+  void animateStack()
+
+  async function animateStack() {
+    let changed = false
+    function commit() {
+      if (changed || sequence !== stackSwitchSequence) return
+      changed = true
+      change()
+    }
+    try {
+      await prepareStackPreviews(nextIndex, id !== null || !stackedTabs.value)
+      if (sequence !== stackSwitchSequence) return
+      if (id !== null && !tabs.value.some((tab) => tab.id === id)) return
+      if (themeTransition) {
+        commit()
+        return
+      }
+      stackMotion.value = direction
+      await nextTick()
+      if (!deck?.isConnected || sequence !== stackSwitchSequence) return
+      const transition = deck.startViewTransition!(async () => {
+        commit()
+        await nextTick()
+        updateCentralSize()
+        await new Promise((resolve) => window.requestAnimationFrame(resolve))
+      })
+      stackTransition = transition
+      void transition.ready.catch(() => {})
+      await transition.finished
+    } catch {
+      commit()
+    } finally {
+      if (id !== null && activeTab.value === id) focusDocumentTab(id)
+      if (sequence === stackSwitchSequence) {
+        stackTransition = undefined
+        stackMotion.value = undefined
+        stackAnimating.value = false
+        const next = pendingStackChange
+        pendingStackChange = undefined
+        next?.()
+      }
+    }
+  }
+}
+
+async function prepareStackPreviews(index: number, nextStacked: boolean) {
+  if (layoutMode.value === 'source') return
+  const layout = nextStacked
+    ? getStackLayout(workspaceWidth.value, tabs.value.length, index, layoutMode.value !== 'split')
+    : undefined
+  const missing = new Set<string>()
+  for (const position of [index, layout?.secondary]) {
+    const id = position === undefined ? undefined : tabs.value[position]?.id
+    if (id && !cachedPreview(id)) missing.add(id)
+  }
+  if (!missing.size) return
+  await new Promise<void>((resolve) => {
+    const stop = renderScheduler.subscribe(({ documentId }) => {
+      missing.delete(documentId)
+      if (!missing.size) finish()
+    })
+    const deadline = window.setTimeout(finish, 160)
+    function finish() {
+      window.clearTimeout(deadline)
+      stop()
+      resolve()
+    }
+    for (const id of missing) scheduleDocumentRender(id)
   })
 }
 
@@ -273,12 +554,6 @@ function scheduleStats(id: string) {
   })
 }
 
-function scheduleDocumentSave(id: string) {
-  if (!editorRegistry.isDirty(id) || conflicts.value[id]) return
-  const request = buildSaveRequest(id)
-  if (request) saveCoordinator.schedule(request)
-}
-
 function watchAuthorizedDocument(token: OpenDocument['token']) {
   void fileIpc?.watchDocument(token).catch(() => {
     lastCommand.value = '文件变更监听不可用；切回应用时仍会复核磁盘版本'
@@ -289,9 +564,9 @@ function describeSaveError(error: unknown) {
   const payload = error as { code?: string; message?: string }
   if (payload?.code === 'CONFLICT_DURING_COMMIT') {
     const operationId = (error as { operationId?: string })?.operationId
-    return `提交期间发现磁盘竞态，恢复副本已保留${operationId ? `（${operationId}）` : ''}；自动保存已暂停`
+    return `提交期间发现磁盘竞态，恢复副本已保留${operationId ? `（${operationId}）` : ''}`
   }
-  if (payload?.code === 'CONFLICT') return '磁盘文件已变化，已暂停自动保存；请另存为以保留当前编辑'
+  if (payload?.code === 'CONFLICT') return '磁盘文件已变化；请另存为或处理冲突后再保存'
   if (payload?.code === 'READ_ONLY') return '文件为只读状态，当前编辑仍保留在内存中'
   if (payload?.code === 'DISK_FULL') return '磁盘空间不足，当前编辑仍保留在内存中'
   if (payload?.code === 'FILE_BUSY') return '文件正被其他程序占用，可重试或另存为'
@@ -319,6 +594,7 @@ async function beginConflict(
       reason = (error as { code?: string })?.code === 'NOT_FOUND' ? 'missing' : 'unavailable'
     }
   }
+  if (!tabs.value.includes(tab)) return
   conflicts.value = {
     ...conflicts.value,
     [id]: createConflictSession(id, base, editorRegistry.getText(id), disk, reason),
@@ -329,10 +605,10 @@ async function beginConflict(
 }
 
 function describeConflict(reason: ConflictSession['reason']) {
-  if (reason === 'missing') return '原文件已删除或移动，自动保存已暂停；不会自动重建原文件'
-  if (reason === 'unavailable') return '无法读取原文件，自动保存已暂停；请另存为保留当前编辑'
-  if (reason === 'replaced') return '原文件已被替换，自动保存已暂停；请查看差异或明确覆盖'
-  return '文件已在外部更新，自动保存已暂停；请查看差异或明确处理'
+  if (reason === 'missing') return '原文件已删除或移动；请另存为保留当前编辑'
+  if (reason === 'unavailable') return '无法读取原文件；请另存为保留当前编辑'
+  if (reason === 'replaced') return '原文件已被替换；请查看差异或明确覆盖'
+  return '文件已在外部更新；请查看差异或明确处理'
 }
 
 async function reloadConflict(id: string) {
@@ -372,7 +648,7 @@ function keepConflictEdits(id: string) {
   saveStates.value = { ...saveStates.value, [id]: 'conflict' }
   saveErrors.value = {
     ...saveErrors.value,
-    [id]: '已保留当前编辑，自动保存仍暂停；请另存为或明确覆盖',
+    [id]: '已保留当前编辑；如需保存，请另存为或明确覆盖',
   }
 }
 
@@ -394,20 +670,20 @@ async function overwriteConflict(id: string) {
       await beginConflict(id)
       return
     }
-    await saveDocument(id, true)
-    lastCommand.value = '已确认覆盖最新磁盘版本'
+    await saveDocument(id)
+    if (!editorRegistry.isDirty(id)) lastCommand.value = '已确认覆盖最新磁盘版本'
   } catch (error) {
     await beginConflict(id, 'modified', describeSaveError(error))
     saveErrors.value = { ...saveErrors.value, [id]: describeSaveError(error) }
   }
 }
 
-async function saveDocument(id: string, manual = false) {
+async function saveDocument(id: string) {
   const tab = tabs.value.find((item) => item.id === id)
-  if (!tab) return
+  if (!tab || savingAs.has(id)) return
   const session = editorRegistry.get(id)
-  if (!session || !editorRegistry.isDirty(id)) return
-  if (conflicts.value[id]) {
+  if (!session) return
+  if (conflicts.value[id] || saveStates.value[id] === 'conflict') {
     lastCommand.value = '文档存在冲突，请先重新加载、另存为或确认覆盖'
     return
   }
@@ -415,14 +691,14 @@ async function saveDocument(id: string, manual = false) {
     await saveDocumentAs(id)
     return
   }
+  if (!editorRegistry.isDirty(id)) return
   if (tab.readOnly) {
     lastCommand.value = '文件为只读状态，请使用另存为'
     return
   }
   const request = buildSaveRequest(id)
   if (!request) return
-  if (manual) await saveCoordinator.saveNow(request)
-  else saveCoordinator.schedule(request)
+  await saveCoordinator.saveNow(request)
 }
 
 function buildSaveRequest(id: string) {
@@ -472,6 +748,10 @@ async function saveDocumentAs(id: string) {
     lastCommand.value = '另存为仅在桌面应用中可用'
     return
   }
+  if (savingAs.has(id) || saveCoordinator.status(id) === 'saving') return
+  savingAs.add(id)
+  const previousStatus = saveStates.value[id] ?? 'idle'
+  saveStates.value[id] = 'saving'
   const text = editorRegistry.getText(id)
   try {
     const saved = await fileIpc.saveDocumentAs(
@@ -479,11 +759,16 @@ async function saveDocumentAs(id: string) {
       tab.metadata ?? { bom: false, lineEndings: [], trailingNewline: false },
       session.revision,
     )
-    if (!saved) return
+    if (!saved) {
+      saveStates.value[id] = previousStatus
+      return
+    }
     if (tab.token) void fileIpc.unwatchDocument(tab.token)
     tab.token = saved.token
     tab.label = saved.name
-    tab.displayPath = saved.displayPath
+    tab.displayPath = fileDisplayPath(saved.displayPath)
+    knownFileTokens.set(tab.displayPath.toLowerCase(), saved.token)
+    rememberRecentFile(tab.displayPath)
     tab.identity = saved.identity
     tab.metadata = saved.metadata
     tab.diskVersion = saved.diskVersion
@@ -491,20 +776,21 @@ async function saveDocumentAs(id: string) {
     editorRegistry.markSaved(id, text)
     tab.modified = editorRegistry.isDirty(id)
     conflicts.value = { ...conflicts.value, [id]: undefined }
+    delete saveErrors.value[id]
     saveCoordinator.resume(id)
     saveStates.value = { ...saveStates.value, [id]: 'saved' }
     watchAuthorizedDocument(saved.token)
-    if (editorRegistry.isDirty(id)) scheduleDocumentSave(id)
-    if (editorRegistry.isDirty(id)) scheduleDocumentSave(id)
   } catch (error) {
     saveErrors.value = { ...saveErrors.value, [id]: describeSaveError(error) }
     saveStates.value = { ...saveStates.value, [id]: 'error' }
+  } finally {
+    savingAs.delete(id)
   }
 }
 
 async function saveAllDocuments() {
-  const dirtyTabs = tabs.value.filter((tab) => tab.modified && !tab.readOnly)
-  await Promise.all(dirtyTabs.map((tab) => saveDocument(tab.id, true)))
+  const dirtyTabs = tabs.value.filter((tab) => editorRegistry.isDirty(tab.id) && !tab.readOnly)
+  for (const tab of dirtyTabs) await saveDocument(tab.id)
 }
 
 function handlePreviewClick(event: MouseEvent) {
@@ -517,7 +803,7 @@ function handlePreviewClick(event: MouseEvent) {
     return
   }
   if (target.ownerDocument.getSelection()?.toString()) return
-  if (target.closest('button, input, img, summary, video, audio, .preview-edit-panel')) return
+  if (target.closest('button, input, img, summary, video, audio, .preview-code-header')) return
   const block = target.closest<HTMLElement>('[data-source-block]') ?? findNearestMappedBlock(target)
   if (!block) return
   const mapped = sourceMapService.getBlock(block.dataset.sourceBlock ?? '')
@@ -529,33 +815,6 @@ function handlePreviewClick(event: MouseEvent) {
   )
     return
   previewScroll.revealSource(mapped.fromLine, mapped.toLineExclusive)
-}
-
-function editablePreviewRange(
-  snapshot: Pick<PreviewResult, 'documentId' | 'revision'>,
-  block: SourceBlock,
-) {
-  const session = editorRegistry.get(snapshot.documentId)
-  if (
-    !session ||
-    snapshot.documentId !== activeTab.value ||
-    session.revision !== snapshot.revision ||
-    session.state.readOnly ||
-    activeDocument.value?.readOnly
-  )
-    return
-  const doc = session.state.doc
-  if (
-    block.fromLine < 0 ||
-    block.toLineExclusive > doc.lines ||
-    block.fromLine >= block.toLineExclusive
-  )
-    return
-  let last = block.toLineExclusive
-  while (last > block.fromLine + 1 && !doc.line(last).text.trim()) last--
-  const from = doc.line(block.fromLine + 1).from
-  const to = doc.line(last).to
-  return { doc, from, to, text: doc.sliceString(from, to) }
 }
 
 function findNearestMappedBlock(target: Element) {
@@ -575,6 +834,7 @@ function findNearestMappedBlock(target: Element) {
 function bindPreviewInteractions() {
   const frameDocument = previewFrame.value?.contentDocument
   if (!frameDocument) return
+  frameDocument.addEventListener('pointerdown', dismissMenuOnOutsidePress, true)
   frameDocument.removeEventListener('click', handlePreviewClick)
   frameDocument.addEventListener('click', handlePreviewClick)
   previewScroll.attach(frameDocument)
@@ -584,7 +844,6 @@ function bindPreviewInteractions() {
 
 function updatePreview() {
   const result = previewResult?.documentId === activeTab.value ? previewResult : undefined
-  if (result && previewEditing.isEditing(result.documentId)) return
   sourceMapService.setBlocks(result?.blocks ?? [])
   previewScroll.update(
     result?.documentId,
@@ -594,18 +853,60 @@ function updatePreview() {
   )
   const article =
     previewFrame.value?.contentDocument?.querySelector<HTMLElement>('article.markdown-body')
-  if (article) previewEditing.decorate(article, result, !activeDocument.value?.readOnly)
+  if (article) previewContent.decorate(article, result, !activeDocument.value?.readOnly)
+}
+
+function updateSecondPreview() {
+  const article =
+    secondPreviewFrame.value?.contentDocument?.querySelector<HTMLElement>('article.markdown-body')
+  if (!article) return
+  const tab = secondDocument.value
+  const result = secondPreviewResult?.documentId === tab?.id ? secondPreviewResult : undefined
+  if (article.dataset.documentId !== tab?.id) {
+    article.ownerDocument.defaultView?.scrollTo(0, 0)
+    article.dataset.documentId = tab?.id ?? ''
+  }
+  article.innerHTML = result?.html ?? ''
+  secondPreviewContent.decorate(article, result, !tab?.readOnly)
+}
+
+function bindSecondPreview() {
+  secondPreviewFrame.value?.contentDocument?.addEventListener(
+    'pointerdown',
+    dismissMenuOnOutsidePress,
+    true,
+  )
+  updatePreviewTheme()
+  updateSecondPreview()
 }
 
 function updatePreviewTheme() {
-  const root = previewFrame.value?.contentDocument?.documentElement
-  if (!root) return
-  if (themePreference.value === 'system') delete root.dataset.theme
-  else root.dataset.theme = themePreference.value
+  for (const frame of [previewFrame.value, secondPreviewFrame.value]) {
+    const root = frame?.contentDocument?.documentElement
+    if (!root) continue
+    if (themePreference.value === 'system') delete root.dataset.theme
+    else root.dataset.theme = themePreference.value
+  }
+}
+
+function selectOutline(heading: OutlineHeading) {
+  const id = activeTab.value
+  if (
+    !id ||
+    id !== sidebarTab.value ||
+    previewResult?.documentId !== id ||
+    previewResult.revision !== editorRegistry.get(id)?.revision
+  )
+    return
+  previewScroll.revealHeading(heading.blockId, heading.line)
 }
 
 function updateCentralSize() {
   centralWidth.value = central.value?.clientWidth ?? 0
+  const leading = stackGroupsRef.value?.find((group) =>
+    group.classList.contains('stack-rail-start'),
+  )
+  if (stackedTabs.value && leading) leading.scrollLeft = leading.scrollWidth
 }
 
 function setNavWidth(event: PointerEvent) {
@@ -626,14 +927,12 @@ function stopResize() {
 
 function setPreviewRatio(event: PointerEvent) {
   const element = central.value
-  if (!element) return
+  if (!element || splitWidth.value <= 0) return
   const bounds = element.getBoundingClientRect()
-  const minimum = Math.min(50, (320 / bounds.width) * 100)
-  const maximum = Math.max(50, 100 - (320 / bounds.width) * 100)
-  previewRatio.value = Math.min(
-    maximum,
-    Math.max(minimum, ((event.clientX - bounds.left) / bounds.width) * 100),
-  )
+  const spine = stackedTabs.value ? stackSpineWidth : 0
+  const offset = event.clientX - bounds.left - spine
+  previewRatio.value =
+    (Math.min(separatorMax.value, Math.max(320, offset)) / splitWidth.value) * 100
 }
 
 function startSplitResize(event: PointerEvent) {
@@ -654,9 +953,7 @@ function onKeyResize(event: KeyboardEvent) {
   const delta = event.key === 'ArrowLeft' ? -16 : event.key === 'ArrowRight' ? 16 : 0
   if (!delta) return
   const nextPixels = Math.min(separatorMax.value, Math.max(320, previewPixels.value + delta))
-  previewRatio.value = centralWidth.value
-    ? (nextPixels / centralWidth.value) * 100
-    : previewRatio.value
+  if (splitWidth.value > 0) previewRatio.value = (nextPixels / splitWidth.value) * 100
   event.preventDefault()
 }
 
@@ -669,9 +966,66 @@ function chooseMode(mode: LayoutMode) {
   if (mode !== 'split') narrowPane.value = mode
 }
 
+function chooseCompactPane(pane: 'preview' | 'source') {
+  if (layoutMode.value === 'split') narrowPane.value = pane
+  else chooseMode(pane)
+}
+
 function setThemePreference(theme: ThemePreference) {
   themePreference.value = theme
   settingsStore.setTheme(theme)
+}
+
+function toggleTheme(event?: MouseEvent) {
+  stackTransition?.skipTransition()
+  const theme = darkTheme.value ? 'light' : 'dark'
+  const bounds = (event?.currentTarget as HTMLElement | null)?.getBoundingClientRect()
+  if (
+    !bounds ||
+    !document.startViewTransition ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    setThemePreference(theme)
+    return
+  }
+  themeTransition?.skipTransition()
+  const originX = bounds.left + bounds.width / 2
+  const originY = bounds.top + bounds.height / 2
+  const radius = Math.hypot(
+    Math.max(originX, window.innerWidth - originX),
+    Math.max(originY, window.innerHeight - originY),
+  )
+  const root = document.documentElement
+  root.classList.add('theme-reveal')
+  const transition = document.startViewTransition(async () => {
+    setThemePreference(theme)
+    await nextTick()
+  })
+  themeTransition = transition
+  void transition.ready
+    .then(() => {
+      root.animate(
+        {
+          clipPath: [
+            `circle(0px at ${originX}px ${originY}px)`,
+            `circle(${radius}px at ${originX}px ${originY}px)`,
+          ],
+        },
+        {
+          duration: 440,
+          easing: 'cubic-bezier(.24,.7,.2,1)',
+          fill: 'both',
+          pseudoElement: '::view-transition-new(root)',
+        },
+      )
+    })
+    .catch(() => {})
+  const clear = () => {
+    if (themeTransition !== transition) return
+    themeTransition = undefined
+    root.classList.remove('theme-reveal')
+  }
+  void transition.finished.then(clear, clear)
 }
 
 function updateSystemTheme() {
@@ -710,6 +1064,7 @@ function menuCommands(menu: CommandMenu) {
 }
 
 function commandEnabled(command: CommandDefinition) {
+  if (command.id === 'file.export' && exportBusy.value) return false
   return commandIsEnabled(command, hasDocument.value)
 }
 
@@ -718,23 +1073,35 @@ function showSourcePane() {
   narrowPane.value = 'source'
 }
 
-function dispatchCommand(id: CommandId) {
+function dispatchCommand(id: CommandId, event?: MouseEvent) {
   const command = commands.find((item) => item.id === id)
   if (!command || !commandEnabled(command)) return
+  const secondaryId = secondDocument.value?.id
+  const target =
+    effectiveMode.value === 'source' && secondaryId && focusedSource.value === secondaryId
+      ? secondaryId
+      : (activeTab.value ?? undefined)
   openMenu.value = null
   lastCommand.value = command.label
   switch (id) {
     case 'file.open':
       void chooseAndOpenDocuments()
       break
+    case 'file.openFolder':
+      void chooseWorkspaceFolder()
+      break
     case 'file.save':
-      if (activeTab.value) void saveDocument(activeTab.value, true)
+      if (target) void saveDocument(target)
       break
     case 'file.saveAll':
       void saveAllDocuments()
       break
     case 'file.saveAs':
-      if (activeTab.value) void saveDocumentAs(activeTab.value)
+      if (target) void saveDocumentAs(target)
+      break
+    case 'file.export':
+      if (target && fileIpc) void exportCurrentDocument(target)
+      else lastCommand.value = '请在桌面应用中导出 PDF'
       break
     case 'view.navigation':
       toggleNav()
@@ -756,21 +1123,18 @@ function dispatchCommand(id: CommandId) {
       lastCommand.value = scrollSync.value ? '开启滚动同步' : '关闭滚动同步'
       break
     case 'view.theme':
-      setThemePreference(darkTheme.value ? 'light' : 'dark')
-      break
-    case 'tools.settings':
-      settingsOpen.value = true
+      toggleTheme(event)
       break
     case 'edit.undo':
-      editorRegistry.undo()
+      editorRegistry.undo(target)
       break
     case 'edit.redo':
-      editorRegistry.redo()
+      editorRegistry.redo(target)
       break
     case 'edit.find':
     case 'edit.replace':
       showSourcePane()
-      void nextTick(() => editorRegistry.showSearch(id === 'edit.replace'))
+      void nextTick(() => editorRegistry.showSearch(id === 'edit.replace', target))
       break
     case 'format.heading':
     case 'format.bold':
@@ -783,25 +1147,14 @@ function dispatchCommand(id: CommandId) {
     case 'format.image':
     case 'format.table':
       showSourcePane()
-      void nextTick(() => editorRegistry.format(id))
+      void nextTick(() => editorRegistry.format(id, target))
       break
     case 'file.new': {
-      const id = `untitled-${tabs.value.length + 1}`
-      tabs.value.push({ id, label: `未命名 ${tabs.value.length + 1}`, modified: true })
+      const number = nextUntitled++
+      const id = `untitled-${number}`
+      tabs.value.push({ id, label: `未命名 ${number}`, modified: true })
       editorRegistry.register(id, '')
       activeTab.value = id
-      break
-    }
-    case 'file.close': {
-      const position = tabs.value.findIndex((tab) => tab.id === activeTab.value)
-      if (position < 0) break
-      const closing = tabs.value[position]
-      if (closing?.token) void fileIpc?.unwatchDocument(closing.token)
-      tabs.value.splice(position, 1)
-      activeTab.value = tabs.value[position]?.id ?? tabs.value[position - 1]?.id ?? null
-      if (activeTab.value && !editorRegistry.has(activeTab.value)) {
-        editorRegistry.register(activeTab.value, editorTexts[activeTab.value] ?? '')
-      }
       break
     }
     default:
@@ -823,18 +1176,13 @@ watch(
   { flush: 'post' },
 )
 watch(
-  [activeTab, tabs],
-  () =>
-    settingsStore.updateSession({
-      activeDocument: activeTab.value,
-      tabs: tabs.value.map((tab) => tab.id),
-    }),
-  { deep: true, flush: 'post' },
-)
-watch(
   activeTab,
   (id) => {
-    previewResult = undefined
+    focusedSource.value = undefined
+    const cached = stackedTabs.value ? cachedPreview(id ?? undefined) : undefined
+    outline.value = cached?.headings ?? []
+    outlineReady.value = Boolean(cached)
+    previewResult = cached
     if (!id) previewScroll.detach()
     updatePreview()
     previewScroll.attachSource()
@@ -843,11 +1191,42 @@ watch(
     cursorPosition.value = id ? editorRegistry.cursorPosition(id) : { line: 1, column: 1 }
     if (id) scheduleStats(id)
     else statsScheduler.cancel()
-    scheduleActiveRender()
+    if (!cached) scheduleActiveRender()
+  },
+  { flush: 'post' },
+)
+watch(
+  () => secondDocument.value?.id,
+  (id) => {
+    secondPreviewResult = cachedPreview(id)
+    updateSecondPreview()
+    if (id && !secondPreviewResult) scheduleDocumentRender(id)
+  },
+  { flush: 'post' },
+)
+watch(
+  () => stackPeeks.value.map(({ tab }) => tab.id).join('\n'),
+  () => {
+    for (const { tab } of stackPeeks.value) {
+      if (!cachedPreview(tab.id)) scheduleDocumentRender(tab.id)
+    }
   },
   { flush: 'post' },
 )
 watch(themePreference, updatePreviewTheme)
+if (isTauri()) {
+  watch(
+    themePreference,
+    async (theme) => {
+      try {
+        await getCurrentWindow().setTheme(theme === 'system' ? null : theme)
+      } catch (error) {
+        console.warn('无法同步原生窗口主题', error)
+      }
+    },
+    { immediate: true },
+  )
+}
 watch(
   [scrollSync, effectiveMode],
   () => previewScroll.configure(scrollSync.value, effectiveMode.value === 'split'),
@@ -858,10 +1237,132 @@ watch(favoriteFiles, () => settingsStore.setFavorites(favoriteFiles.value), {
   deep: true,
   flush: 'post',
 })
+watch([activeTab, stackAnimating], ([id, moving]) => {
+  if (!moving) sidebarTab.value = id
+})
+watch([sidebarTab, () => sidebarDocument.value?.token], async ([, token], _, onCleanup) => {
+  workspaceFolder.value = undefined
+  documentFolderMessage.value = ''
+  if (!fileIpc || !token) {
+    documentFolder.value = undefined
+    documentFolderActivePath.value = undefined
+    return
+  }
+  let current = true
+  onCleanup(() => (current = false))
+  documentFolderMessage.value = '正在读取文档所在文件夹…'
+  try {
+    const folder = await fileIpc.openDocumentFolder(token)
+    if (current) {
+      documentFolder.value = folder
+      documentFolderActivePath.value = sidebarDocument.value?.label
+    }
+  } catch (error) {
+    if (current) {
+      documentFolder.value = undefined
+      documentFolderActivePath.value = undefined
+      documentFolderMessage.value = `无法读取文档所在文件夹：${describeOpenError(error)}`
+    }
+  }
+})
 
 function closeTab(tabId: string) {
-  if (activeTab.value !== tabId) activeTab.value = tabId
-  dispatchCommand('file.close')
+  if (saveStates.value[tabId] === 'saving') {
+    lastCommand.value = '正在保存，请稍后关闭'
+    return
+  }
+  if (editorRegistry.isDirty(tabId)) {
+    closeError.value = ''
+    closeRequest.value = { kind: 'tab', ids: [tabId] }
+    return
+  }
+  removeTab(tabId)
+}
+
+function removeTab(tabId: string) {
+  const position = tabs.value.findIndex((tab) => tab.id === tabId)
+  if (position < 0) return
+  openMenu.value = null
+  lastCommand.value = '关闭标签'
+  const [closing] = tabs.value.splice(position, 1)
+  pagePreviews.value.delete(tabId)
+  if (closing?.token) void fileIpc?.unwatchDocument(closing.token).catch(() => {})
+  delete conflicts.value[tabId]
+  delete saveErrors.value[tabId]
+  saveCoordinator.resume(tabId)
+  delete saveStates.value[tabId]
+  if (activeTab.value === tabId) {
+    activeTab.value = tabs.value[position]?.id ?? tabs.value[position - 1]?.id ?? null
+  }
+  if (!activeTab.value) stackedTabs.value = false
+  else if (stackedTabs.value) focusDocumentTab(activeTab.value)
+  void nextTick(() => {
+    if (!tabs.value.some((tab) => tab.id === tabId)) editorRegistry.release(tabId)
+  })
+}
+
+async function confirmClose(save: boolean) {
+  const request = closeRequest.value
+  if (!request || closeBusy.value) return
+  closeError.value = ''
+  closeBusy.value = true
+  try {
+    if (save) {
+      for (const id of request.ids) {
+        if (!editorRegistry.isDirty(id)) continue
+        if (conflicts.value[id] || tabs.value.find((tab) => tab.id === id)?.readOnly)
+          await saveDocumentAs(id)
+        else await saveDocument(id)
+        if (editorRegistry.isDirty(id)) {
+          closeError.value = saveErrors.value[id] ?? '文档尚未保存，窗口保持打开'
+          return
+        }
+      }
+    }
+    closeRequest.value = undefined
+    if (request.kind === 'tab') removeTab(request.ids[0]!)
+    else {
+      flushWindowState()
+      await getCurrentWindow().destroy()
+    }
+  } catch {
+    lastCommand.value = '无法关闭应用'
+  } finally {
+    closeBusy.value = false
+  }
+}
+
+function focusDocumentTab(id: string) {
+  void nextTick(() => {
+    const prefix = stackedTabs.value ? 'stack-tab' : 'document-tab'
+    document.getElementById(`${prefix}-${id}`)?.focus()
+  })
+}
+
+function selectStackTab(id: string) {
+  changeStack(id)
+}
+
+function moveDocumentTab(event: KeyboardEvent, index: number) {
+  const count = tabs.value.length
+  const next =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? count - 1
+        : event.key === 'ArrowRight' || (stackedTabs.value && event.key === 'ArrowDown')
+          ? (index + 1) % count
+          : event.key === 'ArrowLeft' || (stackedTabs.value && event.key === 'ArrowUp')
+            ? (index - 1 + count) % count
+            : -1
+  const tab = tabs.value[next]
+  if (!tab) return
+  event.preventDefault()
+  if (stackedTabs.value) selectStackTab(tab.id)
+  else {
+    activeTab.value = tab.id
+    focusDocumentTab(tab.id)
+  }
 }
 
 async function chooseAndOpenDocuments() {
@@ -878,12 +1379,102 @@ async function chooseAndOpenDocuments() {
   }
 }
 
+async function openLaunchDocuments() {
+  if (!fileIpc) return
+  try {
+    const { documents, errors } = await fileIpc.openLaunchDocuments()
+    for (const document of documents) openAuthorizedDocument(document)
+    if (errors.length) {
+      lastCommand.value = `无法打开启动文档：${describeOpenError(errors[0])}`
+    } else if (documents.length === 1 && documents[0]) {
+      lastCommand.value = `已打开 ${documents[0].name}`
+    } else if (documents.length) {
+      lastCommand.value = `已打开 ${documents.length} 个文件`
+    }
+  } catch (error) {
+    lastCommand.value = `无法打开启动文档：${describeOpenError(error)}`
+  } finally {
+    openingLaunchDocuments.value = false
+  }
+}
+
+async function chooseWorkspaceFolder() {
+  if (!fileIpc) {
+    lastCommand.value = '请在桌面应用中打开文件夹'
+    return
+  }
+  if (choosingFolder) return
+  choosingFolder = true
+  lastCommand.value = ''
+  try {
+    const folder = await fileIpc.chooseAndOpenFolder()
+    if (!folder) return
+    workspaceFolder.value = folder
+    navVisible.value = true
+    activeNav.value = 'files'
+    lastCommand.value = `已打开文件夹：${folder.name}`
+  } catch (error) {
+    reportWorkspaceError(error)
+  } finally {
+    choosingFolder = false
+  }
+}
+
+function reportWorkspaceError(error: unknown) {
+  lastCommand.value = `无法读取文件夹：${describeOpenError(error)}`
+}
+
+async function loadWorkspaceEntries(relativePath: string) {
+  const folder = sidebarFolder.value
+  return fileIpc && folder ? fileIpc.listFolder(folder.token, relativePath) : []
+}
+
+async function openWorkspaceDocument(relativePath: string) {
+  const folder = sidebarFolder.value
+  if (!fileIpc || !folder) return
+  try {
+    const document = await fileIpc.openFolderDocument(folder.token, relativePath)
+    if (sidebarFolder.value?.token !== folder.token) return
+    openAuthorizedDocument(document)
+    workspaceFolder.value = undefined
+    lastCommand.value = `已打开 ${document.name}`
+  } catch (error) {
+    lastCommand.value = describeOpenError(error)
+  }
+}
+
+async function exportCurrentDocument(id: string) {
+  const tab = tabs.value.find((item) => item.id === id)
+  if (!fileIpc || !tab || exportBusy.value) return
+  const source = editorRegistry.getText(tab.id)
+  const name = tab.label.replace(/\.(?:md|markdown)$/i, '')
+  exportBusy.value = true
+  lastCommand.value = '准备导出 PDF…'
+  try {
+    const html = await createDocumentExport(name, source, (code) =>
+      mermaidPreview.render(code, () => true),
+    )
+    const output = await fileIpc.exportDocument(name, html)
+    lastCommand.value = output ? `已导出 ${output}` : '已取消导出'
+  } catch (error) {
+    const detail = (error as { message?: string })?.message
+    lastCommand.value = detail ? `导出失败：${detail}` : '导出失败，请重试'
+  } finally {
+    exportBusy.value = false
+  }
+}
+
 function openAuthorizedDocument(document: OpenDocument) {
+  const id = `file-${document.identity.volume}-${document.identity.index}`
+  const displayPath = fileDisplayPath(document.displayPath)
+  knownFileTokens.set(displayPath.toLowerCase(), document.token)
+  rememberRecentFile(displayPath)
   const existing = tabs.value.find(
     (tab) =>
+      tab.id === id ||
       (tab.identity?.volume === document.identity.volume &&
         tab.identity.index === document.identity.index) ||
-      tab.displayPath?.toLocaleLowerCase() === document.displayPath.toLocaleLowerCase(),
+      samePath(displayPath, tab.displayPath),
   )
   if (existing) {
     const hadConflict = editorRegistry.isDirty(existing.id)
@@ -895,7 +1486,8 @@ function openAuthorizedDocument(document: OpenDocument) {
     if (existing.token && existing.token !== document.token)
       void fileIpc?.unwatchDocument(existing.token)
     existing.token = document.token
-    existing.displayPath = document.displayPath
+    existing.label = document.name
+    existing.displayPath = displayPath
     if (hadConflict) {
       if (changedOnDisk) void beginConflict(existing.id, identityReplaced ? 'replaced' : 'modified')
     } else {
@@ -910,16 +1502,14 @@ function openAuthorizedDocument(document: OpenDocument) {
     }
     watchAuthorizedDocument(document.token)
     activeTab.value = existing.id
-    watchAuthorizedDocument(document.token)
     return
   }
-  const id = `file-${document.identity.volume}-${document.identity.index}`
   tabs.value.push({
     id,
     label: document.name,
     modified: false,
     token: document.token,
-    displayPath: document.displayPath,
+    displayPath,
     identity: document.identity,
     metadata: document.metadata,
     readOnly: document.readOnly,
@@ -928,10 +1518,6 @@ function openAuthorizedDocument(document: OpenDocument) {
   editorRegistry.register(id, document.text, document.text, document.readOnly)
   activeTab.value = id
   watchAuthorizedDocument(document.token)
-  if (!recentFiles.value.includes(document.displayPath)) {
-    recentFiles.value.unshift(document.displayPath)
-    recentFiles.value = recentFiles.value.slice(0, 50)
-  }
 }
 
 function describeOpenError(error: unknown) {
@@ -945,10 +1531,6 @@ function describeOpenError(error: unknown) {
 }
 
 function openFile(file: FileEntry) {
-  if (file.state === 'missing') {
-    lastCommand.value = '文件不存在，可重新定位或移除记录'
-    return
-  }
   const existing = tabs.value.find((tab) => tab.id === file.id)
   if (!existing) tabs.value.push({ id: file.id, label: file.label, modified: false })
   if (!editorRegistry.has(file.id)) {
@@ -956,7 +1538,83 @@ function openFile(file: FileEntry) {
     editorRegistry.register(file.id, text)
   }
   activeTab.value = file.id
-  if (!recentFiles.value.includes(file.path)) recentFiles.value.unshift(file.path)
+  rememberRecentFile(file.path)
+}
+
+function samePath(path: string, other?: string) {
+  return path.toLowerCase() === other?.toLowerCase()
+}
+
+function tabFilePath(tab: DocumentTab) {
+  return tab.displayPath ?? fileEntries.find((file) => file.id === tab.id)?.path
+}
+
+function rememberRecentFile(path: string) {
+  if (recentFiles.value[0] === path) return
+  recentFiles.value = [
+    path,
+    ...recentFiles.value.filter((recent) => !samePath(recent, path)),
+  ].slice(0, 50)
+}
+
+function removeFavorite(path: string) {
+  favoriteFiles.value = favoriteFiles.value.filter((favorite) => !samePath(favorite, path))
+  lastCommand.value = '已取消收藏'
+}
+
+function toggleFavorite() {
+  const path = activeFilePath.value
+  if (!path) return
+  if (isFavorite.value) removeFavorite(path)
+  else {
+    favoriteFiles.value = [path, ...favoriteFiles.value].slice(0, 50)
+    lastCommand.value = '已添加到收藏'
+  }
+}
+
+async function openFileRecord(path: string) {
+  const tab = tabs.value.find((item) => samePath(path, tabFilePath(item)))
+  if (tab) {
+    activeTab.value = tab.id
+    rememberRecentFile(path)
+    lastCommand.value = `已打开 ${tab.label}`
+    return
+  }
+  const sample = fileEntries.find((file) => samePath(path, file.path))
+  if (sample) {
+    openFile(sample)
+    lastCommand.value = `已打开 ${sample.label}`
+    return
+  }
+  const key = path.toLowerCase()
+  const token = knownFileTokens.get(key)
+  if (!fileIpc) {
+    lastCommand.value = '本地文件请在桌面应用中打开'
+    return
+  }
+  try {
+    const document = token
+      ? await fileIpc.openDocument(token).catch((error: unknown) => {
+          if ((error as { code?: string })?.code !== 'INVALID_TOKEN') throw error
+          knownFileTokens.delete(key)
+          return fileIpc.reopenRememberedDocument(path)
+        })
+      : await fileIpc.reopenRememberedDocument(path)
+    openAuthorizedDocument(document)
+    lastCommand.value = `已打开 ${document.name}`
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'INVALID_TOKEN') {
+      lastCommand.value = ''
+      historyAccessPath.value = path
+    } else {
+      lastCommand.value = `${describeOpenError(error)}；可通过「打开文件」重新选择`
+    }
+  }
+}
+
+function reselectHistoryDocument() {
+  historyAccessDialogOpen.value = false
+  void chooseAndOpenDocuments()
 }
 
 function toggleFolder(folder: string) {
@@ -988,8 +1646,28 @@ function shortcutForEvent(event: KeyboardEvent) {
   return `Ctrl+${key}`
 }
 
+function dismissMenuOnOutsidePress(event: PointerEvent) {
+  if (!openMenu.value) return
+  const target = event.target as Element | null
+  if (!target?.closest?.('.command-menu') || !commandBar.value?.contains(target)) {
+    openMenu.value = null
+  }
+}
+
 function onGlobalKeydown(event: KeyboardEvent) {
-  if (event.isComposing || event.defaultPrevented) return
+  if (
+    event.isComposing ||
+    event.defaultPrevented ||
+    closeDialogOpen.value ||
+    historyAccessDialogOpen.value
+  )
+    return
+  if (openMenu.value && event.key === 'Escape') {
+    commandBar.value?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')?.focus()
+    openMenu.value = null
+    event.preventDefault()
+    return
+  }
   const shortcut = shortcutForEvent(event)
   const command = commands.find((item) => item.shortcut === shortcut)
   if (!command) return
@@ -1002,11 +1680,13 @@ function onGlobalKeydown(event: KeyboardEvent) {
 }
 
 let resizeObserver: ResizeObserver | undefined
+let resizeFrame: number | undefined
 let stopDocumentChanged: UnlistenFn | undefined
+let stopCloseRequested: UnlistenFn | undefined
 function handleDocumentChanged(token: string) {
   const tab = tabs.value.find((item) => item.token === token)
   if (!tab?.token) return
-  if (saveCoordinator.status(tab.id) === 'saving') {
+  if (saveStates.value[tab.id] === 'saving') {
     window.setTimeout(() => handleDocumentChanged(token), 250)
     return
   }
@@ -1017,13 +1697,13 @@ function handleDocumentChanged(token: string) {
       const revision = editorRegistry.get(tab.id)?.revision
       if (
         !editorRegistry.isDirty(tab.id) &&
-        !['waiting', 'saving', 'conflict'].includes(saveCoordinator.status(tab.id))
+        !['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
       ) {
         const adopted = await fileIpc!.adoptDocumentVersion(tab.token!, document.diskVersion)
         if (
           revision !== editorRegistry.get(tab.id)?.revision ||
           editorRegistry.isDirty(tab.id) ||
-          ['waiting', 'saving', 'conflict'].includes(saveCoordinator.status(tab.id))
+          ['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
         ) {
           await beginConflict(tab.id)
           return
@@ -1054,20 +1734,20 @@ async function verifyOpenDocuments() {
       .filter((tab) => tab.token)
       .map(async (tab) => {
         if (!tab.token || !tab.diskVersion) return
-        if (saveCoordinator.status(tab.id) === 'saving') return
+        if (saveStates.value[tab.id] === 'saving') return
         try {
           const disk = await fileIpc.readLatestDocument(tab.token)
           if (!diskVersionChanged(tab.diskVersion, disk.diskVersion)) return
           const revision = editorRegistry.get(tab.id)?.revision
           if (
             !editorRegistry.isDirty(tab.id) &&
-            !['waiting', 'saving', 'conflict'].includes(saveCoordinator.status(tab.id))
+            !['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
           ) {
             const adopted = await fileIpc.adoptDocumentVersion(tab.token, disk.diskVersion)
             if (
               revision !== editorRegistry.get(tab.id)?.revision ||
               editorRegistry.isDirty(tab.id) ||
-              ['waiting', 'saving', 'conflict'].includes(saveCoordinator.status(tab.id))
+              ['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
             ) {
               await beginConflict(tab.id)
               return
@@ -1100,20 +1780,50 @@ onMounted(() => {
   window.addEventListener('pagehide', flushWindowState)
   window.addEventListener('beforeunload', flushWindowState)
   window.addEventListener('focus', verifyOpenDocuments)
-  resizeObserver = new ResizeObserver(updateCentralSize)
+  resizeObserver = new ResizeObserver(() => {
+    if (resizeFrame !== undefined) return
+    resizeFrame = window.requestAnimationFrame(() => {
+      resizeFrame = undefined
+      updateCentralSize()
+    })
+  })
   if (central.value) resizeObserver.observe(central.value)
   updateCentralSize()
   scheduleActiveRender()
   if (activeTab.value) scheduleStats(activeTab.value)
   if (fileIpc) {
-    void listen<string>('document-changed', (event) => handleDocumentChanged(event.payload)).then(
-      (unlisten) => {
+    void openLaunchDocuments()
+    void listen<string>('document-changed', (event) => handleDocumentChanged(event.payload))
+      .then((unlisten) => {
         stopDocumentChanged = unlisten
-      },
-    )
+      })
+      .catch(() => {})
+  }
+  if (isTauri()) {
+    void getCurrentWindow()
+      .onCloseRequested((event) => {
+        if (closeBusy.value || tabs.value.some((tab) => saveStates.value[tab.id] === 'saving')) {
+          event.preventDefault()
+          lastCommand.value = '正在保存，请稍后关闭'
+          return
+        }
+        const ids = tabs.value.filter((tab) => editorRegistry.isDirty(tab.id)).map((tab) => tab.id)
+        if (ids.length) {
+          event.preventDefault()
+          closeError.value = ''
+          closeRequest.value = { kind: 'window', ids }
+        } else flushWindowState()
+      })
+      .then((unlisten) => (stopCloseRequested = unlisten))
+      .catch(() => {
+        lastCommand.value = '无法监听窗口关闭事件，请在退出前手动保存'
+      })
   }
 })
 onBeforeUnmount(() => {
+  ++stackSwitchSequence
+  pendingStackChange = undefined
+  stackTransition?.skipTransition()
   systemThemeQuery.removeEventListener('change', updateSystemTheme)
   window.removeEventListener('resize', updateViewport)
   window.removeEventListener('focus', verifyOpenDocuments)
@@ -1128,14 +1838,17 @@ onBeforeUnmount(() => {
   stopCursorSubscription()
   stopStatsSubscription()
   stopRenderSubscription()
-  stopCompositionSubscription()
   renderScheduler.dispose()
   statsScheduler.dispose()
   saveCoordinator.dispose()
   previewScroll.dispose()
+  mermaidPreview.dispose()
   editorRegistry.destroy()
+  editorRegistry.destroySecondary()
   resizeObserver?.disconnect()
+  if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame)
   stopDocumentChanged?.()
+  stopCloseRequested?.()
 })
 </script>
 
@@ -1143,12 +1856,17 @@ onBeforeUnmount(() => {
   <main
     ref="shell"
     class="app-shell"
-    :class="{ 'nav-collapsed': navCollapsed, 'is-dragging': dragging, 'is-narrow': isNarrow }"
+    :class="{
+      'nav-collapsed': navCollapsed,
+      'is-dragging': dragging,
+      'is-stacked': stackedTabs,
+    }"
     :style="shellStyle"
     aria-label="PaperLei"
+    @pointerdown.capture="dismissMenuOnOutsidePress"
   >
     <header class="app-toolbar">
-      <nav class="command-bar" aria-label="应用菜单">
+      <nav ref="commandBar" class="command-bar" aria-label="应用菜单">
         <div v-for="menu in commandMenus" :key="menu.id" class="command-menu">
           <button
             type="button"
@@ -1173,31 +1891,24 @@ onBeforeUnmount(() => {
               :disabled="!commandEnabled(command)"
               @click="dispatchCommand(command.id)"
             >
-              <span>{{ command.label }}</span><span
-                v-if="command.id === 'view.scrollSync' && scrollSync"
-                aria-hidden="true"
-                >✓</span
-              ><kbd v-if="command.shortcut">{{ command.shortcut }}</kbd>
+              <span>{{ command.label }}</span>
+              <UiIcon v-if="command.id === 'view.scrollSync' && scrollSync" name="check" />
+              <kbd v-if="command.shortcut">{{ command.shortcut }}</kbd>
             </button>
           </div>
         </div>
       </nav>
       <div class="toolbar-actions">
-        <div class="layout-switcher">
-          <select
-            aria-label="文档布局"
-            :value="layoutMode"
-            @change="
-              dispatchCommand(
-                layoutCommands[($event.target as HTMLSelectElement).value as LayoutMode],
-              )
-            "
-          >
-            <option value="split">双栏</option>
-            <option value="preview">仅预览</option>
-            <option value="source">仅源码</option>
-          </select>
-          <UiIcon name="chevron" />
+        <div class="layout-switcher" role="group" aria-label="文档布局">
+          <UiTooltip v-for="layout in layouts" :key="layout.mode" :text="layout.label">
+            <UiButton
+              :aria-label="layout.label"
+              :aria-pressed="layoutMode === layout.mode"
+              @click="dispatchCommand(layout.command)"
+            >
+              <UiIcon :name="layout.mode" />
+            </UiButton>
+          </UiTooltip>
         </div>
         <UiTooltip :text="navCollapsed ? '显示导航栏' : '隐藏导航栏'">
           <UiButton
@@ -1219,30 +1930,23 @@ onBeforeUnmount(() => {
             ><UiIcon name="save"
           /></UiButton>
         </UiTooltip>
-        <UiTooltip text="导出">
+        <UiTooltip text="导出 PDF">
           <UiButton
-            aria-label="导出"
+            aria-label="导出 PDF"
             :disabled="!commandEnabled(commands.find((command) => command.id === 'file.export')!)"
             @click="dispatchCommand('file.export')"
             ><UiIcon name="export"
           /></UiButton>
         </UiTooltip>
-        <UiTooltip :text="themeAction">
-          <UiButton
-            class="theme-toggle"
-            :class="{ 'is-dark': darkTheme }"
-            :aria-label="themeAction"
-            @click="dispatchCommand('view.theme')"
-          >
-            <UiIcon class="theme-moon" name="moon" />
-            <UiIcon class="theme-sun" name="sun" />
-          </UiButton>
-        </UiTooltip>
-        <UiTooltip text="打开设置">
-          <UiButton aria-label="打开设置" @click="dispatchCommand('tools.settings')"
-            ><UiIcon name="settings"
-          /></UiButton>
-        </UiTooltip>
+        <UiButton
+          class="theme-toggle"
+          :class="{ 'is-dark': darkTheme }"
+          :aria-label="themeAction"
+          @click="dispatchCommand('view.theme', $event)"
+        >
+          <UiIcon class="theme-moon" name="moon" />
+          <UiIcon class="theme-sun" name="sun" />
+        </UiButton>
       </div>
     </header>
 
@@ -1271,22 +1975,32 @@ onBeforeUnmount(() => {
         role="tabpanel"
         aria-labelledby="nav-tab-files"
       >
-        <div v-for="[folder, files] in fileFolders" :key="folder" class="file-folder">
+        <WorkspaceTree
+          v-if="sidebarFolder"
+          :key="sidebarFolder.token"
+          :folder="sidebarFolder"
+          :document-folder="!workspaceFolder"
+          :active-path="workspaceFolder ? undefined : documentFolderActivePath"
+          :load-entries="loadWorkspaceEntries"
+          @open="openWorkspaceDocument"
+          @error="reportWorkspaceError"
+        />
+        <div v-else-if="sampleFolder" class="file-folder">
           <button
             class="folder-entry"
             type="button"
-            :aria-expanded="!collapsedFolders.has(folder)"
-            @click="toggleFolder(folder)"
+            :aria-expanded="!collapsedFolders.has(sampleFolder)"
+            @click="toggleFolder(sampleFolder)"
           >
-            <UiIcon name="folder" /><span>{{ folder }}</span
+            <UiIcon name="folder" /><span>{{ sampleFolder }}</span
             ><UiIcon name="chevron" />
           </button>
-          <div v-show="!collapsedFolders.has(folder)">
+          <div v-show="!collapsedFolders.has(sampleFolder)">
             <button
-              v-for="file in files"
+              v-for="file in fileFolders.get(sampleFolder)"
               :key="file.id"
               class="file-entry"
-              :class="{ selected: activeTab === file.id, missing: file.state === 'missing' }"
+              :class="{ selected: sidebarTab === file.id }"
               type="button"
               :aria-label="`${file.label} ${file.path}`"
               :title="file.path"
@@ -1294,30 +2008,40 @@ onBeforeUnmount(() => {
             >
               <UiIcon name="file" />
               <span class="file-entry-text">{{ file.label }}</span>
-              <em v-if="file.state === 'missing'">文件不存在</em>
             </button>
           </div>
         </div>
+        <p v-else class="nav-empty">
+          {{ documentFolderMessage || '打开或保存文档后显示所在文件夹' }}
+        </p>
         <div class="nav-section-title secondary"><UiIcon name="history" />最近打开</div>
+        <p v-if="!recentFiles.length" class="nav-empty">暂无最近打开的文档</p>
         <button
           v-for="path in recentFiles"
           :key="path"
           class="nav-record"
           type="button"
-          @click="lastCommand = `最近打开：${path}`"
+          :title="path"
+          @click="openFileRecord(path)"
         >
-          <UiIcon name="file" /><span>{{ path }}</span>
+          <UiIcon name="file" /><span>{{ fileNameFromPath(path) }}</span>
         </button>
         <div class="nav-section-title secondary"><UiIcon name="star" />收藏</div>
-        <button
-          v-for="path in favoriteFiles"
-          :key="path"
-          class="nav-record"
-          type="button"
-          @click="lastCommand = `收藏：${path}`"
-        >
-          <UiIcon name="file" /><span>{{ path }}</span>
-        </button>
+        <p v-if="!favoriteFiles.length" class="nav-empty">点击文档路径右侧的星标添加收藏</p>
+        <div v-for="path in favoriteFiles" :key="path" class="favorite-record">
+          <button class="nav-record" type="button" :title="path" @click="openFileRecord(path)">
+            <UiIcon name="file" /><span>{{ fileNameFromPath(path) }}</span>
+          </button>
+          <button
+            class="document-action favorite-remove"
+            type="button"
+            :aria-label="`取消收藏 ${path}`"
+            title="取消收藏"
+            @click="removeFavorite(path)"
+          >
+            <UiIcon name="starFilled" />
+          </button>
+        </div>
       </section>
       <section
         v-show="activeNav === 'outline'"
@@ -1326,15 +2050,22 @@ onBeforeUnmount(() => {
         role="tabpanel"
         aria-labelledby="nav-tab-outline"
       >
-        <p v-if="!activeTab" class="nav-empty">打开文档后显示大纲</p>
-        <button
-          v-else
-          class="outline-entry"
-          type="button"
-          @click="lastCommand = '已定位到 PaperLei'"
-        >
-          PaperLei
-        </button>
+        <p v-if="!sidebarTab" class="nav-empty">打开文档后显示大纲</p>
+        <p v-else-if="!displayedOutline.ready" class="nav-empty">正在生成大纲…</p>
+        <p v-else-if="!displayedOutline.headings.length" class="nav-empty">这篇文档还没有标题</p>
+        <ol v-else class="outline-list" aria-label="文档标题">
+          <li v-for="heading in displayedOutline.headings" :key="heading.blockId">
+            <button
+              class="outline-entry"
+              type="button"
+              :title="heading.text"
+              :style="{ '--outline-depth': heading.level - outlineBaseLevel }"
+              @click="selectOutline(heading)"
+            >
+              {{ heading.text }}
+            </button>
+          </li>
+        </ol>
       </section>
       <div
         class="nav-resizer"
@@ -1352,229 +2083,405 @@ onBeforeUnmount(() => {
       />
     </aside>
 
-    <div class="document-tabs" role="tablist" aria-label="打开的文档">
-      <div
-        v-for="tab in tabs"
-        :key="tab.id"
-        class="document-tab"
-        :class="{ selected: activeTab === tab.id }"
-        role="tab"
-        tabindex="0"
-        :aria-selected="activeTab === tab.id"
-        @click="activeTab = tab.id"
-        @keydown.enter="activeTab = tab.id"
-        @keydown.space.prevent="activeTab = tab.id"
-      >
-        <span v-if="tab.modified" aria-label="未保存">●</span>{{ tab.label
-        }}<button
-          class="tab-close"
-          type="button"
-          aria-label="关闭标签"
-          @click.stop="closeTab(tab.id)"
-        >
-          ×
-        </button>
+    <div class="document-strip">
+      <div v-if="!stackedTabs" class="document-tabs" role="tablist" aria-label="打开的文档">
+        <DocumentTabItem
+          v-for="(tab, index) in tabs"
+          :key="tab.id"
+          :button-id="`document-tab-${tab.id}`"
+          :label="tab.label"
+          :path="tabFilePath(tab)"
+          :selected="activeTab === tab.id"
+          :focusable="activeTab === tab.id || (!activeTab && index === 0)"
+          :modified="tab.modified"
+          @select="activeTab = tab.id"
+          @close="closeTab(tab.id)"
+          @navigate="moveDocumentTab($event, index)"
+        />
       </div>
-      <button class="new-tab" type="button" aria-label="新建标签">+</button>
+      <button
+        class="new-tab"
+        type="button"
+        aria-label="新建标签"
+        title="新建标签"
+        @click="dispatchCommand('file.new')"
+      >
+        <UiIcon name="plus" />
+      </button>
+      <button
+        class="document-action stack-toggle"
+        type="button"
+        aria-label="堆叠标签页"
+        :aria-pressed="stackedTabs"
+        :disabled="!hasDocument"
+        :title="stackedTabs ? '恢复横向标签' : '堆叠标签页'"
+        @click="changeStack()"
+      >
+        <UiIcon name="stack" />
+      </button>
     </div>
 
-    <section
-      ref="central"
-      class="workbench"
-      :class="`mode-${effectiveMode}`"
-      :style="centralStyle"
-      aria-label="文档工作区"
-    >
-      <div class="narrow-switcher" role="toolbar" aria-label="窄窗区域切换">
-        <button
-          type="button"
-          :aria-pressed="effectiveMode === 'preview'"
-          @click="narrowPane = 'preview'"
-        >
-          预览
-        </button>
-        <button
-          type="button"
-          :aria-pressed="effectiveMode === 'source'"
-          @click="narrowPane = 'source'"
-        >
-          源码
-        </button>
-      </div>
-      <section
-        v-if="activeTab"
-        class="document-pane preview-pane"
-        aria-labelledby="preview-title"
-        tabindex="0"
-      >
-        <header class="pane-header">
-          <span id="preview-title">预览</span
-          ><span class="pane-hint">{{ activeDocument?.readOnly ? '只读' : '双击编辑' }}</span>
-        </header>
-        <iframe
-          ref="previewFrame"
-          class="preview-frame"
-          title="隔离的 Markdown 预览"
-          sandbox="allow-same-origin"
-          :srcdoc="previewShell"
-          @load="bindPreviewInteractions"
-        />
-      </section>
+    <div ref="documentDeck" class="document-deck" :data-stack-motion="stackMotion">
       <div
-        class="split-resizer"
-        data-resize="split"
-        role="separator"
+        v-if="stackedTabs"
+        class="stacked-tabs"
+        role="tablist"
+        aria-label="打开的文档"
         aria-orientation="vertical"
-        :aria-valuenow="previewPixels"
-        aria-valuemin="320"
-        :aria-valuemax="separatorMax"
-        tabindex="0"
-        aria-label="调整预览和源码宽度"
-        @pointerdown="startSplitResize"
-        @keydown="onKeyResize"
-      />
-      <section v-if="activeTab" class="document-pane source-pane" aria-labelledby="source-title">
-        <header class="pane-header">
-          <span id="source-title">源码</span><span class="pane-hint">Markdown</span>
-        </header>
-        <section
-          v-if="activeDocument && conflicts[activeDocument.id]"
-          class="conflict-panel"
-          aria-label="文件冲突对比"
-          aria-live="polite"
+      >
+        <div
+          v-for="group in stackGroups"
+          :key="group.slot"
+          ref="stackGroup"
+          class="stack-tab-group"
+          :class="[
+            `stack-group-${group.slot}`,
+            group.slot === 'start' || group.slot === 'end'
+              ? `stack-rail stack-rail-${group.slot}`
+              : '',
+            {
+              'stack-open-pair': group.slot === 'open' && secondDocument,
+            },
+          ]"
         >
-          <header class="conflict-heading">
-            <strong>{{ describeConflict(conflicts[activeDocument.id]!.reason) }}</strong>
-            <span>本地编辑不会自动覆盖磁盘版本。</span>
-          </header>
-          <div class="conflict-columns">
-            <section>
-              <h3>基线</h3>
-              <pre>{{ conflicts[activeDocument.id]!.base }}</pre>
-            </section>
-            <section>
-              <h3>当前编辑</h3>
-              <pre>{{ conflicts[activeDocument.id]!.local }}</pre>
-            </section>
-            <section>
-              <h3>磁盘版本</h3>
-              <pre>{{ conflicts[activeDocument.id]!.disk?.text ?? '文件不可用' }}</pre>
-            </section>
-          </div>
-          <div class="conflict-actions">
-            <button
-              v-if="conflicts[activeDocument.id]!.disk"
-              type="button"
-              @click="reloadConflict(activeDocument.id)"
+          <DocumentTabItem
+            v-for="(tab, index) in group.tabs"
+            :key="tab.id"
+            :style="{ viewTransitionName: stackPageName(tab.id, 'spine') }"
+            :button-id="`stack-tab-${tab.id}`"
+            :label="tab.label"
+            :path="tabFilePath(tab)"
+            :selected="activeTab === tab.id"
+            :focusable="activeTab === tab.id"
+            :modified="tab.modified"
+            stacked
+            @select="selectStackTab(tab.id)"
+            @close="closeTab(tab.id)"
+            @navigate="moveDocumentTab($event, group.offset + index)"
+          />
+        </div>
+      </div>
+
+      <StackPagePeek
+        v-for="{ side, tab } in stackPeeks"
+        :key="tab.id"
+        :label="tab.label"
+        :side="side"
+        :html="pagePreviews.get(tab.id)?.html ?? ''"
+        :text="editorRegistry.getText(tab.id).slice(0, 4500)"
+        :source="effectiveMode === 'source'"
+        :theme="themePreference"
+        :content-name="stackPageName(tab.id, effectiveMode === 'source' ? 'source' : 'preview')"
+        :path-name="stackPageName(tab.id, 'path')"
+        @select="selectStackTab(tab.id)"
+      />
+
+      <nav
+        v-if="documentPathParts.length"
+        class="document-path"
+        :class="{
+          'paired-path': secondDocument,
+          'paired-reversed': primaryOnRight,
+          'split-path': effectiveMode === 'split',
+        }"
+        aria-label="当前文档路径"
+      >
+        <div
+          class="document-path-primary"
+          :style="{ viewTransitionName: activeTab ? stackPageName(activeTab, 'path') : undefined }"
+        >
+          <span class="document-path-parts" :title="displayedDocumentPath">
+            <span
+              v-for="(part, index) in documentPathParts"
+              :key="index"
+              class="document-path-part"
+              :aria-current="index === documentPathParts.length - 1 ? 'page' : undefined"
             >
-              重新加载磁盘版本
-            </button>
-            <button type="button" @click="keepConflictEdits(activeDocument.id)">
-              保留当前编辑
+              <UiIcon v-if="index > 0" name="next" /><span>{{ part }}</span>
+            </span>
+          </span>
+          <button
+            class="document-action favorite-toggle"
+            type="button"
+            aria-label="收藏当前文档"
+            :aria-pressed="isFavorite"
+            :disabled="!activeFilePath"
+            :title="!activeFilePath ? '请先保存文档再收藏' : isFavorite ? '取消收藏' : '添加到收藏'"
+            @click="toggleFavorite"
+          >
+            <UiIcon :name="isFavorite ? 'starFilled' : 'star'" />
+          </button>
+        </div>
+        <button
+          v-if="secondDocument"
+          type="button"
+          class="paired-document-name"
+          :title="tabFilePath(secondDocument) ?? secondDocument.label"
+          :style="{ viewTransitionName: stackPageName(secondDocument.id, 'path') }"
+          :aria-label="`切换到 ${secondDocument.label}`"
+          @click="selectStackTab(secondDocument.id)"
+        >
+          <UiIcon name="file" />
+          <span>{{ secondDocument.label }}</span>
+        </button>
+      </nav>
+
+      <section
+        ref="central"
+        class="workbench"
+        :class="[
+          `mode-${effectiveMode}`,
+          {
+            'is-compact': compactWorkbench,
+            'paired-workbench': secondDocument,
+            'paired-reversed': primaryOnRight,
+          },
+        ]"
+        aria-label="文档工作区"
+      >
+        <div v-if="activeTab" class="narrow-switcher" role="toolbar" aria-label="窄窗区域切换">
+          <button
+            type="button"
+            :aria-pressed="effectiveMode === 'preview'"
+            @click="chooseCompactPane('preview')"
+          >
+            预览
+          </button>
+          <button
+            type="button"
+            :aria-pressed="effectiveMode === 'source'"
+            @click="chooseCompactPane('source')"
+          >
+            源码
+          </button>
+        </div>
+        <section
+          v-if="activeTab"
+          class="document-pane preview-pane stack-page-surface"
+          aria-label="预览"
+          tabindex="0"
+          :style="{ viewTransitionName: stackPageName(activeTab, 'preview') }"
+        >
+          <iframe
+            ref="previewFrame"
+            class="preview-frame"
+            title="隔离的 Markdown 预览"
+            sandbox="allow-same-origin"
+            :srcdoc="previewShell"
+            @load="bindPreviewInteractions"
+          />
+        </section>
+        <div
+          v-if="activeTab"
+          class="split-resizer"
+          data-resize="split"
+          role="separator"
+          aria-orientation="vertical"
+          :aria-valuenow="previewPixels"
+          aria-valuemin="320"
+          :aria-valuemax="separatorMax"
+          tabindex="0"
+          aria-label="调整预览和源码宽度"
+          @pointerdown="startSplitResize"
+          @keydown="onKeyResize"
+        />
+        <section
+          v-if="activeTab"
+          class="document-pane source-pane stack-page-surface"
+          aria-label="源码"
+          :style="{ viewTransitionName: stackPageName(activeTab, 'source') }"
+          @focusin="focusedSource = activeTab"
+        >
+          <section
+            v-if="activeDocument && conflicts[activeDocument.id]"
+            class="conflict-panel"
+            aria-label="文件冲突对比"
+            aria-live="polite"
+          >
+            <header class="conflict-heading">
+              <strong>{{ describeConflict(conflicts[activeDocument.id]!.reason) }}</strong>
+              <span>本地编辑不会自动覆盖磁盘版本。</span>
+            </header>
+            <div class="conflict-columns">
+              <section>
+                <h3>基线</h3>
+                <pre>{{ conflicts[activeDocument.id]!.base }}</pre>
+              </section>
+              <section>
+                <h3>当前编辑</h3>
+                <pre>{{ conflicts[activeDocument.id]!.local }}</pre>
+              </section>
+              <section>
+                <h3>磁盘版本</h3>
+                <pre>{{ conflicts[activeDocument.id]!.disk?.text ?? '文件不可用' }}</pre>
+              </section>
+            </div>
+            <div class="conflict-actions">
+              <button
+                v-if="conflicts[activeDocument.id]!.disk"
+                type="button"
+                @click="reloadConflict(activeDocument.id)"
+              >
+                重新加载磁盘版本
+              </button>
+              <button type="button" @click="keepConflictEdits(activeDocument.id)">
+                保留当前编辑
+              </button>
+              <button type="button" @click="saveDocumentAs(activeDocument.id)">另存为</button>
+              <button
+                v-if="conflicts[activeDocument.id]!.disk"
+                type="button"
+                class="conflict-overwrite"
+                @click="overwriteConflict(activeDocument.id)"
+              >
+                确认覆盖磁盘版本
+              </button>
+            </div>
+          </section>
+          <div
+            v-if="activeDocument && saveErrors[activeDocument.id]"
+            class="save-error"
+            role="alert"
+          >
+            <span>{{ saveErrors[activeDocument.id] }}</span>
+            <button
+              v-if="saveStates[activeDocument.id] !== 'conflict'"
+              type="button"
+              @click="saveDocument(activeDocument.id)"
+            >
+              重试
             </button>
             <button type="button" @click="saveDocumentAs(activeDocument.id)">另存为</button>
-            <button
-              v-if="conflicts[activeDocument.id]!.disk"
-              type="button"
-              class="conflict-overwrite"
-              @click="overwriteConflict(activeDocument.id)"
+          </div>
+          <MarkdownEditor
+            :registry="editorRegistry"
+            :document-id="activeTab"
+            :line-wrapping="true"
+            :font-size="14"
+          />
+        </section>
+        <section
+          v-if="secondDocument"
+          class="document-pane secondary-pane stack-page-surface"
+          :aria-label="`${secondDocument.label} · ${effectiveMode === 'source' ? '源码' : '预览'}`"
+          :style="{
+            viewTransitionName: stackPageName(
+              secondDocument.id,
+              effectiveMode === 'source' ? 'source' : 'preview',
+            ),
+          }"
+          @focusin="focusedSource = secondDocument.id"
+        >
+          <iframe
+            v-if="effectiveMode === 'preview'"
+            ref="secondPreviewFrame"
+            class="preview-frame secondary-preview-frame"
+            :title="`${secondDocument.label} · 隔离的 Markdown 预览`"
+            sandbox="allow-same-origin"
+            :srcdoc="previewShell"
+            @load="bindSecondPreview"
+          />
+          <template v-else>
+            <div
+              v-if="conflicts[secondDocument.id] || saveErrors[secondDocument.id]"
+              class="save-error"
+              role="alert"
             >
-              确认覆盖磁盘版本
-            </button>
+              <span>{{ saveErrors[secondDocument.id] ?? '文件存在冲突' }}</span>
+              <button type="button" @click="activeTab = secondDocument.id">查看详情</button>
+            </div>
+            <MarkdownEditor
+              :registry="editorRegistry"
+              :document-id="secondDocument.id"
+              :line-wrapping="true"
+              :font-size="14"
+              secondary
+            />
+          </template>
+        </section>
+        <section v-if="!activeTab && openingLaunchDocuments" class="empty-document" role="status">
+          正在启动 PaperLei…
+        </section>
+        <section v-else-if="!activeTab" class="empty-document" aria-label="欢迎页">
+          <img
+            class="welcome-logo"
+            src="./assets/paperlei-logo.png"
+            alt=""
+            width="64"
+            height="64"
+          />
+          <h2>开始使用 PaperLei</h2>
+          <p>打开文件、新建文档，或从最近打开中继续。</p>
+          <div class="empty-actions">
+            <UiButton variant="primary" @click="dispatchCommand('file.new')">新建文档</UiButton
+            ><UiButton @click="chooseAndOpenDocuments">打开文件</UiButton>
           </div>
         </section>
-        <div v-if="activeDocument && saveErrors[activeDocument.id]" class="save-error" role="alert">
-          <span>{{ saveErrors[activeDocument.id] }}</span>
-          <button
-            v-if="saveStates[activeDocument.id] !== 'conflict'"
-            type="button"
-            @click="saveDocument(activeDocument.id, true)"
-          >
-            重试
-          </button>
-          <button type="button" @click="saveDocumentAs(activeDocument.id)">另存为</button>
-        </div>
-        <MarkdownEditor
-          :registry="editorRegistry"
-          :document-id="activeTab"
-          :line-wrapping="true"
-          :font-size="14"
-        />
       </section>
-      <section v-if="!activeTab" class="empty-document" aria-label="欢迎页">
-        <h2>开始使用 PaperLei</h2>
-        <p>打开文件、新建文档，或从最近打开中继续。</p>
-        <div class="empty-actions">
-          <UiButton variant="primary" @click="dispatchCommand('file.new')">新建文档</UiButton
-          ><UiButton @click="chooseAndOpenDocuments">打开文件</UiButton>
-        </div>
-      </section>
-    </section>
+    </div>
+
+    <UiDialog v-model="historyAccessDialogOpen" title="重新选择历史文件">
+      <p v-if="historyAccessPath" :title="historyAccessPath">
+        PaperLei 尚未获得读取「{{ fileNameFromPath(historyAccessPath) }}」的授权。请重新选择该文件；
+        打开成功后，下次可从历史记录直接打开。
+      </p>
+      <template #actions>
+        <UiButton autofocus @click="historyAccessDialogOpen = false">取消</UiButton>
+        <UiButton variant="primary" @click="reselectHistoryDocument">重新选择文件</UiButton>
+      </template>
+    </UiDialog>
+
+    <UiDialog
+      v-model="closeDialogOpen"
+      title="保存未保存的更改？"
+      @cancel="closeBusy && $event.preventDefault()"
+    >
+      <p>以下文档有未保存的更改。不保存就关闭将丢弃这些更改。</p>
+      <ul>
+        <li v-for="tab in closeDocuments" :key="tab.id">{{ tab.label }}</li>
+      </ul>
+      <p v-if="closeError" role="alert">{{ closeError }}</p>
+      <template #actions>
+        <UiButton autofocus :disabled="closeBusy" @click="closeDialogOpen = false">取消</UiButton>
+        <UiButton variant="danger" :disabled="closeBusy" @click="confirmClose(false)">
+          {{ closeRequest?.kind === 'window' ? '全部不保存' : '不保存' }}
+        </UiButton>
+        <UiButton variant="primary" :disabled="closeBusy" @click="confirmClose(true)">
+          {{ closeRequest?.kind === 'window' ? '全部保存' : '保存' }}
+        </UiButton>
+      </template>
+    </UiDialog>
 
     <footer class="status-bar" aria-label="文档状态">
       <span class="command-feedback" role="status" aria-label="命令反馈" aria-live="polite">{{
         lastCommand ? `已执行：${lastCommand}` : ''
       }}</span>
       <span class="status-document" role="status" aria-label="文档保存状态">{{
-        activeDocument ? `${activeDocument.label} · ${saveStatus}` : '未打开文档'
+        displayedStatus.label
+          ? `${displayedStatus.label} · ${displayedStatus.saveStatus}`
+          : '未打开文档'
       }}</span>
-      <span v-if="activeDocument" class="status-cursor" title="行列从 1 开始，列按字素簇计数"
-        >行 {{ cursorPosition.line }}，列 {{ cursorPosition.column }}</span
+      <span v-if="displayedStatus.label" class="status-cursor" title="行列从 1 开始，列按字素簇计数"
+        >行 {{ displayedStatus.cursor.line }}，列 {{ displayedStatus.cursor.column }}</span
       >
       <span
-        v-if="activeDocument"
+        v-if="displayedStatus.label"
         class="status-statistics"
         title="统计基于 Markdown 源码，字符数包含空白与换行"
       >
-        <template v-if="currentStats"
-          >{{ currentStats.words }} 字 · {{ currentStats.characters }} 字符</template
+        <template v-if="displayedStatus.stats"
+          >{{ displayedStatus.stats.words }} 字 ·
+          {{ displayedStatus.stats.characters }} 字符</template
         >
-        <template v-else>{{ statsPending ? '统计中…' : '统计不可用' }}</template>
+        <template v-else>{{ displayedStatus.pending ? '统计中…' : '统计不可用' }}</template>
       </span>
       <span class="status-mode">{{
-        effectiveMode === 'preview'
+        displayedStatus.mode === 'preview'
           ? '仅预览模式'
-          : effectiveMode === 'source'
+          : displayedStatus.mode === 'source'
             ? '仅源码模式'
             : '双栏模式'
       }}</span>
     </footer>
-
-    <UiDialog v-model="settingsOpen" title="设置">
-      <div class="settings-panel">
-        <label class="settings-field"
-          >主题
-          <select
-            aria-label="主题偏好"
-            :value="themePreference"
-            @change="
-              setThemePreference(($event.target as HTMLSelectElement).value as ThemePreference)
-            "
-          >
-            <option value="system">跟随系统</option>
-            <option value="light">浅色</option>
-            <option value="dark">深色</option>
-          </select>
-        </label>
-        <label class="settings-field"
-          >默认布局
-          <select
-            aria-label="默认布局"
-            :value="layoutMode"
-            @change="chooseMode(($event.target as HTMLSelectElement).value as LayoutMode)"
-          >
-            <option value="split">双栏</option>
-            <option value="preview">仅预览</option>
-            <option value="source">仅源码</option>
-          </select>
-        </label>
-        <p v-if="settingsStore.notice === 'repaired'" class="settings-warning" role="status">
-          配置文件无法读取，已恢复默认设置。
-        </p>
-      </div>
-      <template #actions>
-        <UiButton variant="primary" @click="settingsOpen = false">完成</UiButton>
-      </template>
-    </UiDialog>
   </main>
 </template>

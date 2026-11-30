@@ -34,8 +34,6 @@ export type SettingsState = {
   }
   session: {
     window: WindowBounds
-    tabs: string[]
-    activeDocument: string | null
     workspace: string | null
   }
   recent: string[]
@@ -73,12 +71,10 @@ export function createDefaultSettings(): SettingsState {
     },
     session: {
       window: { ...defaultWindow },
-      tabs: ['readme', 'notes'],
-      activeDocument: 'readme',
       workspace: null,
     },
-    recent: ['docs/README.md', 'docs/notes.md'],
-    favorites: ['docs/README.md'],
+    recent: [],
+    favorites: [],
   }
 }
 
@@ -127,7 +123,7 @@ export function parseSettings(raw: unknown): SettingsState | null {
   const theme = migratedSettings.theme
   const mode = layout.mode
   const narrowPane = layout.narrowPane
-  const state: SettingsState = {
+  return {
     settings: {
       schemaVersion: SETTINGS_SCHEMA_VERSION,
       theme:
@@ -162,20 +158,11 @@ export function parseSettings(raw: unknown): SettingsState | null {
             ? rawWindow.maximized
             : defaults.session.window.maximized,
       },
-      tabs: boundedStringList(session.tabs, defaults.session.tabs, 50),
-      activeDocument:
-        typeof session.activeDocument === 'string' || session.activeDocument === null
-          ? session.activeDocument
-          : defaults.session.activeDocument,
       workspace: typeof session.workspace === 'string' ? session.workspace : null,
     },
     recent: boundedStringList(migrated.recent, defaults.recent, 50),
     favorites: boundedStringList(migrated.favorites, defaults.favorites, 50),
   }
-  if (state.session.activeDocument && !state.session.tabs.includes(state.session.activeDocument)) {
-    state.session.activeDocument = state.session.tabs[0] ?? null
-  }
-  return state
 }
 
 export function loadSettings(storage: StorageLike | null = getBrowserStorage()): LoadResult {

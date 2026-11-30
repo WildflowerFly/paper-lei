@@ -4,6 +4,8 @@
   --bg-panel: light-dark(#f6f8fa, #161b22);
   --bg-hover: light-dark(#eaeef2, #21262d);
   --bg-selected: light-dark(#e5e7eb, #30363d);
+  --editor-selection: light-dark(#e0e0e0, #3c444d);
+  --editor-selection-inactive: light-dark(#ededed, #2d333b);
   --text-primary: light-dark(#1f2328, #e6edf3);
   --text-secondary: light-dark(#59636e, #9da7b3);
   --text-disabled: light-dark(#8c959f, #6e7681);

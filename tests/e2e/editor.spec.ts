@@ -1,9 +1,8 @@
 import { expect, test } from '@playwright/test'
+import { openSampleDocuments } from './sample-documents'
 
 test.beforeEach(async ({ page }) => {
-  await page.goto('/')
-  await page.evaluate(() => localStorage.clear())
-  await page.reload()
+  await openSampleDocuments(page)
 })
 
 test('renders a CodeMirror markdown editor with line numbers and wrapping', async ({ page }) => {
@@ -13,6 +12,47 @@ test('renders a CodeMirror markdown editor with line numbers and wrapping', asyn
   await expect(page.locator('.cm-lineNumbers')).toBeVisible()
   await expect(page.locator('.cm-content')).toContainText('PaperLei')
 })
+
+for (const [theme, focused, unfocused] of [
+  ['light', 'rgb(224, 224, 224)', 'rgb(237, 237, 237)'],
+  ['dark', 'rgb(60, 68, 77)', 'rgb(45, 51, 59)'],
+] as const) {
+  test(`keeps a multiline source selection visible in ${theme} mode`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.getByRole('tab', { name: /notes\.md/ }).click()
+    const editor = page.getByRole('textbox', { name: '源码编辑器' })
+    await editor.press('Control+End')
+    await editor.press('Control+Shift+Home')
+
+    const selection = page.locator('.cm-selectionBackground')
+    const cursorLine = page.locator('.cm-line.cm-activeLine')
+    await expect(selection.first()).toHaveCSS('background-color', focused)
+    await expect(selection.last()).toHaveCSS('background-color', focused)
+    await expect(cursorLine).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+    const firstCharacterLeft = await editor
+      .locator('.cm-line')
+      .first()
+      .evaluate((line) => {
+        const text = line.ownerDocument.createTreeWalker(line, 4).nextNode()!
+        const character = line.ownerDocument.createRange()
+        character.setStart(text, 0)
+        character.setEnd(text, 1)
+        return character.getBoundingClientRect().left
+      })
+    const firstHighlight = await selection.first().boundingBox()
+    expect(firstHighlight).not.toBeNull()
+    expect(Math.abs(firstHighlight!.x - firstCharacterLeft)).toBeLessThan(1)
+
+    await page
+      .getByRole('group', { name: '文档布局' })
+      .getByRole('button', { name: '双栏' })
+      .focus()
+    await expect(selection.first()).toHaveCSS('background-color', unfocused)
+    await editor.press('ArrowLeft')
+    await expect(selection).toHaveCount(0)
+    await expect(cursorLine).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  })
+}
 
 test('keeps each document text and dirty marker independent across tab switches', async ({
   page,

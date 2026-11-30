@@ -6,6 +6,7 @@ const props = withDefaults(
   defineProps<{
     registry: EditorRegistry
     documentId: string
+    secondary?: boolean
     lineWrapping?: boolean
     fontSize?: number
   }>(),
@@ -15,16 +16,20 @@ const props = withDefaults(
 const host = useTemplateRef('host')
 
 function activate() {
-  if (host.value) props.registry.activate(props.documentId, host.value, props)
+  if (!host.value) return
+  if (props.secondary) props.registry.activateSecondary(props.documentId, host.value, props)
+  else props.registry.activate(props.documentId, host.value, props)
 }
 
 onMounted(activate)
-watch(() => props.documentId, activate)
+watch(() => props.documentId, activate, { flush: props.secondary ? 'post' : 'pre' })
 watch(
   () => [props.lineWrapping, props.fontSize],
-  () => props.registry.updateOptions(props),
+  () => (props.secondary ? activate() : props.registry.updateOptions(props)),
 )
-onBeforeUnmount(() => props.registry.destroy())
+onBeforeUnmount(() =>
+  props.secondary ? props.registry.destroySecondary() : props.registry.destroy(),
+)
 </script>
 
 <template>

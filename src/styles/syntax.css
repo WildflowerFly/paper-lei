@@ -1,0 +1,93 @@
+:root {
+  --code-font-family: 'Cascadia Code', Consolas, 'Liberation Mono', monospace;
+  --code-font-size: 14px;
+  --code-line-height: 1.6;
+  --syntax-heading: light-dark(#af2439, #ff7b88);
+  --syntax-mark: light-dark(#5c6675, #8996a8);
+  --syntax-fence: light-dark(#634292, #bca5ed);
+  --syntax-link: light-dark(#0056a7, #82baff);
+  --syntax-url: light-dark(#83488c, #e4a5ed);
+  --syntax-string: light-dark(#a03a20, #edac92);
+  --syntax-keyword: light-dark(#1747ae, #8eb9ff);
+  --syntax-control: light-dark(#763aaa, #d0a4ed);
+  --syntax-number: light-dark(#075d83, #a5d1fa);
+  --syntax-type: light-dark(#096285, #79c7e8);
+  --syntax-function: light-dark(#78451b, #ebce8a);
+  --syntax-name: light-dark(#164878, #a8d2ff);
+  --syntax-tag: light-dark(#974025, #e7957c);
+  --syntax-comment: light-dark(#596474, #a2acbc);
+}
+
+.syntax-heading,
+.markdown-body pre .hljs-section {
+  color: var(--syntax-heading);
+  font-weight: 600;
+}
+.syntax-mark,
+.markdown-body pre :is(.hljs-bullet, .hljs-punctuation, .hljs-operator) {
+  color: var(--syntax-mark);
+}
+.syntax-fence,
+.markdown-body pre .hljs-meta {
+  color: var(--syntax-fence);
+}
+.syntax-link,
+.markdown-body pre .hljs-link {
+  color: var(--syntax-link);
+}
+.syntax-url,
+.markdown-body pre .hljs-symbol {
+  color: var(--syntax-url);
+}
+.syntax-string,
+.markdown-body pre :is(.hljs-string, .hljs-regexp, .hljs-code) {
+  color: var(--syntax-string);
+}
+.syntax-keyword,
+.markdown-body pre :is(.hljs-keyword, .hljs-built_in, .hljs-selector-tag) {
+  color: var(--syntax-keyword);
+}
+.syntax-control,
+.markdown-body pre :is(.hljs-doctag, .hljs-template-tag) {
+  color: var(--syntax-control);
+}
+.syntax-number,
+.markdown-body pre :is(.hljs-number, .hljs-literal) {
+  color: var(--syntax-number);
+}
+.syntax-type,
+.markdown-body pre :is(.hljs-type, .hljs-class, .hljs-title.class_) {
+  color: var(--syntax-type);
+}
+.syntax-function,
+.markdown-body pre .hljs-title:not(.class_) {
+  color: var(--syntax-function);
+}
+.syntax-name,
+.markdown-body pre :is(.hljs-variable, .hljs-attr, .hljs-attribute, .hljs-property, .hljs-params) {
+  color: var(--syntax-name);
+}
+.syntax-tag,
+.markdown-body pre :is(.hljs-tag, .hljs-name, .hljs-selector-class) {
+  color: var(--syntax-tag);
+}
+.syntax-comment,
+.markdown-body pre :is(.hljs-comment, .hljs-quote) {
+  color: var(--syntax-comment);
+}
+.syntax-strong,
+.markdown-body pre .hljs-strong {
+  color: var(--syntax-control);
+  font-weight: 600;
+}
+.syntax-emphasis,
+.markdown-body pre .hljs-emphasis {
+  color: var(--syntax-control);
+  font-style: italic;
+}
+.syntax-strike {
+  text-decoration: line-through;
+}
+.syntax-invalid {
+  color: var(--syntax-heading);
+}

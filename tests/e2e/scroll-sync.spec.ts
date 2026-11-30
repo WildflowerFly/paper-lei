@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { openSampleDocuments } from './sample-documents'
 
 function preview(page: Page) {
   return page.frameLocator('.preview-frame')
@@ -14,7 +15,7 @@ function documentSource(sections: number) {
 }
 
 async function enterDocument(page: Page, sections = 48) {
-  await page.goto('/')
+  await openSampleDocuments(page)
   await page.locator('.cm-content').click()
   await page.keyboard.press('Control+A')
   await page.keyboard.insertText(documentSource(sections))

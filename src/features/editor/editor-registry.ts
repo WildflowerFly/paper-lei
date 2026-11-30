@@ -1,14 +1,7 @@
-import { markdown } from '@codemirror/lang-markdown'
 import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands'
+import { bracketMatching, foldGutter, indentUnit, indentOnInput } from '@codemirror/language'
 import {
-  bracketMatching,
-  defaultHighlightStyle,
-  foldGutter,
-  indentUnit,
-  indentOnInput,
-  syntaxHighlighting,
-} from '@codemirror/language'
-import {
+  Compartment,
   EditorState,
   StateEffect,
   StateField,
@@ -25,8 +18,10 @@ import {
   EditorView,
   type DecorationSet,
 } from '@codemirror/view'
+import { readApplicationStyleNonce } from '../../platform/application-style'
 import { formatSelection, type FormatCommand } from './editor-format'
 import { documentSearch, showDocumentSearch } from './editor-search'
+import { markdownSourceSyntax } from './source-syntax'
 
 const setSourceHighlight = StateEffect.define<number[] | null>()
 const sourceHighlight = StateField.define<DecorationSet>({
@@ -80,9 +75,8 @@ const baseExtensions: Extension = [
   highlightActiveLine(),
   bracketMatching(),
   indentOnInput(),
-  syntaxHighlighting(defaultHighlightStyle),
   keymap.of([...defaultKeymap, ...historyKeymap]),
-  markdown(),
+  markdownSourceSyntax,
   EditorState.tabSize.of(2),
   indentUnit.of('  '),
   EditorState.allowMultipleSelections.of(true),
@@ -92,14 +86,18 @@ const baseExtensions: Extension = [
 
 export class EditorRegistry {
   private readonly sessions = new Map<string, EditorSession>()
+  private readonly styleNonce = readApplicationStyleNonce()
+  private readonly lineWrapping = new Compartment()
+  private readonly noLineWrapping = []
   private activeId: string | null = null
   private view: EditorView | null = null
+  private secondaryId?: string
+  private secondaryView?: EditorView
   private readonly highlightTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private options: EditorOptions = {}
   private readonly listeners = new Set<(change: EditorChange) => void>()
   private readonly scrollListeners = new Set<(id: string) => void>()
   private readonly cursorListeners = new Set<(id: string) => void>()
-  private readonly compositionListeners = new Set<(id: string, composing: boolean) => void>()
 
   subscribe(listener: (change: EditorChange) => void) {
     this.listeners.add(listener)
@@ -114,11 +112,6 @@ export class EditorRegistry {
   subscribeCursor(listener: (id: string) => void) {
     this.cursorListeners.add(listener)
     return () => this.cursorListeners.delete(listener)
-  }
-
-  subscribeComposition(listener: (id: string, composing: boolean) => void) {
-    this.compositionListeners.add(listener)
-    return () => this.compositionListeners.delete(listener)
   }
 
   cursorPosition(id: string) {
@@ -154,6 +147,12 @@ export class EditorRegistry {
     return this.sessions.has(id)
   }
 
+  release(id: string) {
+    clearTimeout(this.highlightTimers.get(id))
+    this.highlightTimers.delete(id)
+    this.sessions.delete(id)
+  }
+
   get(id: string) {
     return this.sessions.get(id)
   }
@@ -179,8 +178,7 @@ export class EditorRegistry {
   reload(id: string, text: string) {
     const session = this.require(id)
     const selection = session.state.selection.main
-    const scrollTop =
-      this.view && this.activeId === id ? this.view.scrollDOM.scrollTop : session.scrollTop
+    const scrollTop = this.viewFor(id)?.scrollDOM.scrollTop ?? session.scrollTop
     session.savedText = text
     this.applyTransaction(
       id,
@@ -195,7 +193,8 @@ export class EditorRegistry {
     for (const listener of this.listeners)
       listener({ id, revision: session.revision, dirty: false })
     requestAnimationFrame(() => {
-      if (this.view && this.activeId === id) this.view.scrollDOM.scrollTop = scrollTop
+      const view = this.viewFor(id)
+      if (view) view.scrollDOM.scrollTop = scrollTop
       else session.scrollTop = scrollTop
     })
   }
@@ -217,6 +216,7 @@ export class EditorRegistry {
         dispatch: (transaction) => this.dispatchActive(transaction),
       })
       this.view.scrollDOM.addEventListener('scroll', this.handleScroll, { passive: true })
+      this.restoreScroll(this.view, id)
     } else {
       if (this.activeId) {
         const current = this.require(this.activeId)
@@ -224,13 +224,28 @@ export class EditorRegistry {
       }
       this.activeId = id
       this.view.setState(this.require(id).state)
-      requestAnimationFrame(() => {
-        if (this.view && this.activeId === id)
-          this.view.scrollDOM.scrollTop = this.require(id).scrollTop
-      })
+      this.restoreScroll(this.view, id)
     }
     this.configureView()
     return this.view
+  }
+
+  activateSecondary(id: string, parent: HTMLElement, options: EditorOptions) {
+    if (!this.secondaryView) {
+      this.secondaryView = new EditorView({
+        state: this.require(id).state,
+        parent,
+        dispatch: (transaction) => {
+          if (this.secondaryId) this.applyTransaction(this.secondaryId, transaction)
+        },
+      })
+    } else if (id !== this.secondaryId) {
+      this.rememberSecondaryScroll()
+      this.secondaryView.setState(this.require(id).state)
+    }
+    this.secondaryId = id
+    this.restoreScroll(this.secondaryView, id)
+    this.configureEditor(this.secondaryView, options)
   }
 
   updateOptions(options: EditorOptions) {
@@ -238,22 +253,26 @@ export class EditorRegistry {
     this.configureView()
   }
 
-  undo() {
-    if (this.view) undo(this.view)
+  undo(id?: string) {
+    const view = this.viewFor(id)
+    if (view) undo(view)
   }
 
-  redo() {
-    if (this.view) redo(this.view)
+  redo(id?: string) {
+    const view = this.viewFor(id)
+    if (view) redo(view)
   }
 
-  showSearch(replace: boolean) {
-    if (this.view) showDocumentSearch(this.view, replace)
+  showSearch(replace: boolean, id?: string) {
+    const view = this.viewFor(id)
+    if (view) showDocumentSearch(view, replace)
   }
 
-  format(command: FormatCommand) {
-    if (!this.view || this.view.state.readOnly || this.view.composing) return
-    this.view.dispatch(formatSelection(this.view.state, command))
-    this.view.focus()
+  format(command: FormatCommand, id?: string) {
+    const view = this.viewFor(id)
+    if (!view || view.state.readOnly || view.composing) return
+    view.dispatch(formatSelection(view.state, command))
+    view.focus()
   }
 
   revealLine(line: number, toLineExclusive = line + 1) {
@@ -295,14 +314,13 @@ export class EditorRegistry {
     return view.state.doc.lineAt(block.from).number - 1 + offset
   }
 
-  scrollTopForSourceLine(sourceLine: number) {
+  scrollToSourceLine(sourceLine: number) {
     const view = this.view
-    if (!view?.scrollDOM.clientHeight) return undefined
+    if (!view?.scrollDOM.clientHeight) return
     const line = Math.min(view.state.doc.lines, Math.floor(sourceLine) + 1)
-    const block = view.lineBlockAt(view.state.doc.line(line).from)
-    const documentOrigin =
-      view.documentTop - view.scrollDOM.getBoundingClientRect().top + view.scrollDOM.scrollTop
-    return documentOrigin + block.top + (sourceLine % 1) * block.height
+    const { from } = view.state.doc.line(line)
+    const offset = (sourceLine % 1) * view.lineBlockAt(from).height
+    view.dispatch({ effects: EditorView.scrollIntoView(from, { y: 'start', yMargin: -offset }) })
   }
 
   activeDocument() {
@@ -320,6 +338,29 @@ export class EditorRegistry {
     this.activeId = null
   }
 
+  destroySecondary() {
+    this.rememberSecondaryScroll()
+    this.secondaryView?.destroy()
+    this.secondaryView = undefined
+    this.secondaryId = undefined
+  }
+
+  private viewFor(id?: string) {
+    if (id === undefined || id === this.activeId) return this.view
+    if (id === this.secondaryId) return this.secondaryView
+  }
+
+  private rememberSecondaryScroll() {
+    if (this.secondaryId && this.secondaryView)
+      this.require(this.secondaryId).scrollTop = this.secondaryView.scrollDOM.scrollTop
+  }
+
+  private restoreScroll(view: EditorView, id: string) {
+    requestAnimationFrame(() => {
+      if (this.viewFor(id) === view) view.scrollDOM.scrollTop = this.require(id).scrollTop
+    })
+  }
+
   private handleScroll = () => {
     if (this.activeId) {
       for (const listener of this.scrollListeners) listener(this.activeId)
@@ -331,18 +372,10 @@ export class EditorRegistry {
       doc: text,
       extensions: [
         baseExtensions,
+        EditorView.cspNonce.of(this.styleNonce),
+        this.lineWrapping.of(EditorView.lineWrapping),
         EditorState.readOnly.of(readOnly),
         EditorState.changeFilter.of((transaction) => !readOnly || !transaction.docChanged),
-        EditorView.domEventHandlers({
-          compositionstart: () => {
-            for (const listener of this.compositionListeners) listener(id, true)
-            return false
-          },
-          compositionend: () => {
-            for (const listener of this.compositionListeners) listener(id, false)
-            return false
-          },
-        }),
         EditorView.contentAttributes.of({
           'aria-label': '源码编辑器',
           'aria-multiline': 'true',
@@ -353,10 +386,15 @@ export class EditorRegistry {
   }
 
   private configureView() {
-    if (!this.view) return
-    const className = this.options.lineWrapping ? 'cm-lineWrapping' : ''
-    this.view.dom.classList.toggle('cm-lineWrapping', Boolean(className))
-    this.view.dom.style.setProperty('--editor-font-size', `${this.options.fontSize ?? 14}px`)
+    if (this.view) this.configureEditor(this.view, this.options)
+  }
+
+  private configureEditor(view: EditorView, options: EditorOptions) {
+    const wrapping = options.lineWrapping === false ? this.noLineWrapping : EditorView.lineWrapping
+    if (this.lineWrapping.get(view.state) !== wrapping) {
+      view.dispatch({ effects: this.lineWrapping.reconfigure(wrapping) })
+    }
+    view.dom.style.setProperty('--editor-font-size', `${options.fontSize ?? 14}px`)
   }
 
   private applyTransaction(id: string, transaction: Transaction) {
@@ -367,8 +405,8 @@ export class EditorRegistry {
       const change = { id, revision: session.revision, dirty: this.isDirty(id) }
       for (const listener of this.listeners) listener(change)
     }
-    if (this.view && this.activeId === id && this.view.state !== transaction.state) {
-      this.view.update([transaction])
+    for (const view of [this.view, this.secondaryView]) {
+      if (view?.state === transaction.startState) view.update([transaction])
     }
     if (transaction.selection || transaction.docChanged) {
       for (const listener of this.cursorListeners) listener(id)

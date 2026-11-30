@@ -12,13 +12,18 @@ export type SourceBlock = {
   scrollKey?: string
   fenceLanguage?: string
   highlightedLanguage?: string
+  fenceCode?: string
+  taskColumn?: number
 }
 
 export type RawRenderResult = {
   html: string
   blocks: SourceBlock[]
   sourceProof?: string
+  headings?: OutlineHeading[]
 }
+
+export type OutlineHeading = { blockId: string; level: number; text: string; line: number }
 
 export type RenderRequest = {
   documentId: string
@@ -68,6 +73,16 @@ function addHeadingAnchors(tokens: Token[]) {
   }
 }
 
+function outlineText(tokens: Token[]): string {
+  return tokens
+    .map((token) => {
+      if (token.type === 'softbreak' || token.type === 'hardbreak') return ' '
+      if (token.children?.length) return outlineText(token.children)
+      return ['text', 'code_inline', 'image'].includes(token.type) ? token.content : ''
+    })
+    .join('')
+}
+
 function isMappedToken(token: Token) {
   return [
     'heading_open',
@@ -77,6 +92,7 @@ function isMappedToken(token: Token) {
     'blockquote_open',
     'fence',
     'table_open',
+    'list_item_open',
   ].includes(token.type)
 }
 
@@ -97,8 +113,19 @@ function collectBlocks(tokens: Token[], source: string, env: RenderEnvironment) 
   const occurrences = new Map<string, number>()
   let blockIndex = 0
   let highlightBudget = 120_000
-  for (const token of tokens) {
+  for (const [index, token] of tokens.entries()) {
     if (!token.map || token.hidden || !isMappedToken(token)) continue
+    const taskCheckbox =
+      token.type === 'list_item_open' ? tokens[index + 2]?.children?.[0] : undefined
+    const taskLine = tokens[index + 1]?.map?.[0] ?? token.map[0]
+    const taskMarker =
+      taskCheckbox?.type === 'html_inline' &&
+      /^<input class="task-list-item-checkbox"/.test(taskCheckbox.content)
+        ? /^(?:[\t ]*(?:> ?|(?:[-+*]|\d{1,9}[.)])[\t ]+))*[\t ]*\[([ xX])\][\t ]/.exec(
+            lines[taskLine] ?? '',
+          )
+        : null
+    if (token.type === 'list_item_open' && (!taskMarker || !taskCheckbox)) continue
     const blockId = `block-${blockIndex++}`
     token.attrSet('data-source-block', blockId)
     const block: SourceBlock = {
@@ -109,9 +136,10 @@ function collectBlocks(tokens: Token[], source: string, env: RenderEnvironment) 
     }
     if (token.type === 'fence') {
       block.fenceLanguage = token.info.trim().split(/\s+/)[0] ?? ''
+      block.fenceCode = token.content.replace(/\n$/, '')
       const highlight =
-        token.content.length <= highlightBudget
-          ? highlightCode(token.content, block.fenceLanguage)
+        block.fenceLanguage.toLowerCase() !== 'mermaid' && token.content.length <= highlightBudget
+          ? highlightCode(token.content, block.fenceLanguage, markdown.utils.escapeHtml)
           : undefined
       highlightBudget = Math.max(0, highlightBudget - token.content.length)
       if (highlight) {
@@ -120,6 +148,22 @@ function collectBlocks(tokens: Token[], source: string, env: RenderEnvironment) 
       }
     } else if (token.type !== 'table_open') {
       token.attrSet('data-source-proof', env.sourceProof)
+    }
+    if (taskMarker && taskCheckbox) {
+      block.fromLine = taskLine
+      block.taskColumn = taskMarker[0].lastIndexOf('[') + 1
+      const inline = tokens[index + 2]!
+      const TokenConstructor = token.constructor as new (
+        type: string,
+        tag: string,
+        nesting: number,
+      ) => Token
+      const open = new TokenConstructor('html_inline', '', 0)
+      const close = new TokenConstructor('html_inline', '', 0)
+      open.content = '<span class="task-list-item-content">'
+      close.content = '</span>'
+      inline.children!.splice(1, 0, open)
+      inline.children!.push(close)
     }
     if (token.level === 0) {
       const fingerprint = `${token.type}:${hashBlock(lines, block.fromLine, block.toLineExclusive)}`
@@ -163,9 +207,23 @@ export function renderMarkdown(source: string): RawRenderResult {
   const tokens = markdown.parse(source, env)
   addHeadingAnchors(tokens)
   const blocks = collectBlocks(tokens, source, env)
+  const headings = tokens.flatMap((token, index): OutlineHeading[] => {
+    const blockId = token.attrGet('data-source-block')
+    if (token.type !== 'heading_open' || typeof blockId !== 'string' || !token.map) return []
+    const text = outlineText(tokens[index + 1]?.children ?? []).trim()
+    return [
+      {
+        blockId,
+        level: Number(token.tag.slice(1)),
+        text: text || '未命名标题',
+        line: token.map[0],
+      },
+    ]
+  })
   return {
     html: markdown.renderer.render(tokens, markdown.options, env),
     blocks,
+    headings,
     sourceProof: env.sourceProof,
   }
 }

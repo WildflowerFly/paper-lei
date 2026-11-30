@@ -1,91 +1,61 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { SaveCoordinator } from './save-coordinator'
 
 describe('SaveCoordinator', () => {
-  afterEach(() => vi.useRealTimers())
+  function request(revision: number, save: () => Promise<void> = async () => undefined) {
+    return { documentId: 'doc', revision, save: vi.fn(save), onSaved: vi.fn() }
+  }
 
-  it('waits 800ms after the latest edit before saving', async () => {
-    vi.useFakeTimers()
-    const saved: number[] = []
+  function pendingWrite() {
+    let resolve!: () => void
+    const promise = new Promise<void>((complete) => (resolve = complete))
+    return { promise, resolve }
+  }
+
+  it('serializes manual saves and keeps only the latest queued snapshot', async () => {
     const coordinator = new SaveCoordinator(() => undefined)
-    const request = (revision: number) => ({
-      documentId: 'doc',
-      revision,
-      save: async () => undefined,
-      onSaved: () => saved.push(revision),
-    })
+    const firstWrite = pendingWrite()
+    const first = request(1, () => firstWrite.promise)
+    const second = request(2)
+    const latest = request(3)
+    const saves = [first, second, latest].map((item) => coordinator.saveNow(item))
 
-    coordinator.schedule(request(1))
-    await vi.advanceTimersByTimeAsync(700)
-    coordinator.schedule(request(2))
-    await vi.advanceTimersByTimeAsync(799)
-    expect(saved).toEqual([])
-    await vi.advanceTimersByTimeAsync(1)
-    expect(saved).toEqual([2])
-    coordinator.dispose()
+    expect(first.save).toHaveBeenCalledOnce()
+    expect(second.save).not.toHaveBeenCalled()
+    expect(latest.save).not.toHaveBeenCalled()
+    firstWrite.resolve()
+    await Promise.all(saves)
+
+    expect(second.save).not.toHaveBeenCalled()
+    expect(latest.save).toHaveBeenCalledOnce()
+    expect(coordinator.status('doc')).toBe('saved')
   })
 
-  it('serializes writes and saves the latest queued revision', async () => {
-    vi.useFakeTimers()
-    const resolveFirst = vi.fn<() => void>()
-    const saved: number[] = []
-    const coordinator = new SaveCoordinator(() => undefined, 1)
-    const first = new Promise<void>((resolve) => resolveFirst.mockImplementation(resolve))
-    coordinator.schedule({
-      documentId: 'doc',
-      revision: 1,
-      save: () => first,
-      onSaved: () => saved.push(1),
+  it('reports failures without retrying and accepts a new manual save', async () => {
+    const coordinator = new SaveCoordinator(() => undefined)
+    const failing = request(1, async () => {
+      throw new Error('disk full')
     })
-    await vi.advanceTimersByTimeAsync(1)
-    coordinator.schedule({
-      documentId: 'doc',
-      revision: 2,
-      save: async () => undefined,
-      onSaved: () => saved.push(2),
-    })
-    await vi.advanceTimersByTimeAsync(1)
-    expect(saved).toEqual([])
-    resolveFirst()
-    await vi.runAllTimersAsync()
-    expect(saved).toEqual([1, 2])
-    coordinator.dispose()
+
+    await coordinator.saveNow(failing)
+    expect(failing.onSaved).not.toHaveBeenCalled()
+    expect(failing.save).toHaveBeenCalledOnce()
+    expect(coordinator.status('doc')).toBe('error')
+    await coordinator.saveNow(request(2))
+    expect(coordinator.status('doc')).toBe('saved')
   })
 
-  it('pauses automatic retries after a conflict but allows manual retry', async () => {
-    const statuses: string[] = []
-    const coordinator = new SaveCoordinator((_id, status) => statuses.push(status), 1)
-    const conflict = Object.assign(new Error('changed'), { code: 'CONFLICT' })
-    const request = {
-      documentId: 'doc',
-      revision: 1,
-      save: vi.fn().mockRejectedValueOnce(conflict).mockResolvedValue(undefined),
-      onSaved: vi.fn(),
-    }
+  it('drops queued writes when a conflict pauses the document', async () => {
+    const coordinator = new SaveCoordinator(() => undefined)
+    const firstWrite = pendingWrite()
+    const first = coordinator.saveNow(request(1, () => firstWrite.promise))
+    const pending = request(2)
+    const second = coordinator.saveNow(pending)
 
-    await coordinator.saveNow(request)
-    expect(coordinator.status('doc')).toBe('conflict')
-    coordinator.schedule(request)
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    expect(request.save).toHaveBeenCalledTimes(1)
-    await coordinator.saveNow({ ...request, revision: 2 })
-    expect(request.save).toHaveBeenCalledTimes(2)
-    expect(statuses).toContain('conflict')
-    coordinator.dispose()
-  })
-
-  it('drops pending writes when a conflict session pauses a document', async () => {
-    vi.useFakeTimers()
-    const save = vi.fn().mockResolvedValue(undefined)
-    const coordinator = new SaveCoordinator(() => undefined, 10)
-    coordinator.schedule({ documentId: 'doc', revision: 1, save, onSaved: vi.fn() })
     coordinator.pause('doc')
-    await vi.advanceTimersByTimeAsync(20)
-    expect(save).not.toHaveBeenCalled()
+    firstWrite.resolve()
+    await Promise.all([first, second])
+    expect(pending.save).not.toHaveBeenCalled()
     expect(coordinator.status('doc')).toBe('conflict')
-    coordinator.schedule({ documentId: 'doc', revision: 2, save, onSaved: vi.fn() })
-    await vi.advanceTimersByTimeAsync(20)
-    expect(save).not.toHaveBeenCalled()
-    coordinator.dispose()
   })
 })

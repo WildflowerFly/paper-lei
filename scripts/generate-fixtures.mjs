@@ -22,7 +22,7 @@ export function makeFixture(kind, byteLength) {
 export async function generateFixtures(directory) {
   await mkdir(directory, { recursive: true })
   await copyFile(
-    new URL('../src/assets/studio.svg', import.meta.url),
+    new URL('../tests/fixtures/sample.svg', import.meta.url),
     resolve(directory, 'sample.svg'),
   )
   for (const size of [1, 5, 10]) {

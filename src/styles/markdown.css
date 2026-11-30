@@ -205,132 +205,95 @@ body {
 }
 
 .markdown-body pre {
-  padding: 16px;
+  padding: 12px 14px;
   overflow: auto;
-  border-radius: 6px;
+  border: 1px solid var(--md-border-muted);
+  border-radius: 8px;
   background: var(--md-code);
-  line-height: 1.45;
+  font: var(--code-font-size) / var(--code-line-height) var(--code-font-family);
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+
+@media screen {
+  .markdown-body pre {
+    font-size: 12px;
+  }
 }
 
 .markdown-body pre code {
   padding: 0;
   background: transparent;
-  font-size: 100%;
-  white-space: pre;
-}
-
-.markdown-body .hljs-keyword,
-.markdown-body .hljs-selector-tag,
-.markdown-body .hljs-literal {
-  color: light-dark(#a52630, #ff9a99);
-}
-.markdown-body .hljs-string,
-.markdown-body .hljs-regexp,
-.markdown-body .hljs-quote {
-  color: light-dark(#184a91, #a9d4ff);
-}
-.markdown-body .hljs-title,
-.markdown-body .hljs-function,
-.markdown-body .hljs-type {
-  color: light-dark(#6639a6, #d2a8ff);
-}
-.markdown-body .hljs-number,
-.markdown-body .hljs-built_in,
-.markdown-body .hljs-tag,
-.markdown-body .hljs-attr,
-.markdown-body .hljs-attribute {
-  color: light-dark(#006179, #83d9df);
-}
-.markdown-body .hljs-comment {
-  color: var(--md-muted);
-  font-style: italic;
-}
-.markdown-body .hljs-meta,
-.markdown-body .hljs-variable {
-  color: light-dark(#81500e, #efbb86);
+  font: inherit;
 }
 
 .markdown-body [data-source-block][tabindex]:focus-visible {
   outline: 2px solid var(--md-link);
   outline-offset: 2px;
 }
-.markdown-body pre:has(+ .preview-code-footer) {
-  margin-bottom: 0;
+.preview-code-block {
+  margin-bottom: 16px;
+  overflow: hidden;
   border: 1px solid var(--md-border-muted);
+  border-radius: 8px;
+  background: var(--md-code);
 }
-.preview-code-footer {
+.markdown-body .preview-code-block > pre {
+  margin: 0;
+  padding-block-start: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.preview-code-header {
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  min-height: 28px;
-  margin: 3px 0 14px;
+  gap: 8px;
+  padding: 7px 13px 0;
+  color: var(--md-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+.preview-code-language {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+.markdown-body .preview-diagram-image {
+  display: none;
+  width: 100%;
+  height: auto;
+  padding: 8px;
+}
+.markdown-body .preview-diagram.shows-diagram > pre {
+  display: none;
+}
+.preview-diagram.shows-diagram .preview-diagram-image {
+  display: block;
+  box-sizing: border-box;
+}
+.markdown-body .preview-diagram-note {
+  margin: 0 14px 10px;
   color: var(--md-muted);
   font-size: 12px;
 }
-.preview-code-footer button,
-.preview-edit-actions button {
-  padding: 3px 10px;
+.preview-code-header button {
+  flex: none;
+  margin-bottom: 4px;
+  padding: 2px 7px;
   border: 1px solid var(--md-border);
   border-radius: 5px;
-  background: var(--md-neutral);
-  color: var(--md-text);
+  background: var(--md-canvas);
+  color: inherit;
   font: inherit;
   cursor: pointer;
 }
-.preview-code-footer button:hover,
-.preview-edit-actions button:hover {
+.preview-code-header button:hover {
   background: var(--md-neutral-emphasis);
-}
-.preview-code-footer button {
-  min-width: 88px;
-  color: var(--md-muted);
-}
-.preview-edit-panel {
-  box-sizing: border-box;
-  margin: 0 0 16px;
-  padding: 10px;
-  border: 1px solid var(--md-border);
-  border-radius: 6px;
-  background: var(--md-neutral);
-  color: var(--md-text);
-  font-size: 13px;
-}
-.preview-edit-panel.is-language-edit {
-  width: min(100%, 330px);
-  margin-inline-start: auto;
-}
-.preview-edit-panel label {
-  display: grid;
-  gap: 5px;
-}
-.preview-edit-panel textarea,
-.preview-edit-panel input {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 7px;
-  border: 1px solid var(--md-border);
-  border-radius: 4px;
-  background: var(--md-canvas);
-  color: inherit;
-  font:
-    13px/1.55 Consolas,
-    monospace;
-}
-.preview-edit-panel textarea {
-  resize: vertical;
-}
-.preview-edit-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-  margin-top: 8px;
-}
-.markdown-body .preview-edit-message {
-  margin: 6px 0 0;
-  color: light-dark(#a52630, #ff9a99);
-}
-.preview-edit-message:empty {
-  display: none;
 }
 
 .markdown-body .table-scroll {
@@ -340,7 +303,8 @@ body {
 }
 
 .markdown-body table {
-  width: max-content;
+  width: 100%;
+  margin-bottom: 0;
   border-spacing: 0;
   border-collapse: collapse;
 }
@@ -350,6 +314,16 @@ body {
   padding: 6px 13px;
   border: 1px solid var(--md-border);
   text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.markdown-body td code,
+.markdown-body th code {
+  white-space: normal;
+}
+.markdown-body :is(th, td):first-child:nth-last-child(2) {
+  width: min(20%, 12em);
+  min-width: min(6em, 22vi);
 }
 
 .markdown-body th {
@@ -371,11 +345,38 @@ body {
 }
 
 .markdown-body .task-list-item-checkbox {
-  margin: 0 0.5em 0.2em -1.5em;
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin: 0 0.5em 0.17em -1.45em;
+  border: 1px solid var(--md-muted);
+  border-radius: 4px;
+  background: var(--md-neutral);
   vertical-align: middle;
 }
+.markdown-body .task-list-item-checkbox:not(:disabled) {
+  cursor: pointer;
+}
+.markdown-body .task-list-item-checkbox:checked {
+  border-color: light-dark(#000, #878f99);
+  background: #000;
+}
+.markdown-body .task-list-item-checkbox:checked::after {
+  width: 14px;
+  height: 14px;
+  background: #fff;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M5 12l5 5l10 -10' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  content: '';
+}
+.markdown-body .task-list-item-checkbox:focus-visible {
+  outline: 2px solid var(--md-link);
+  outline-offset: 2px;
+}
 
-.markdown-body .task-list-item-checkbox:checked + * {
+.markdown-body .task-list-item-checkbox:checked + .task-list-item-content {
   color: var(--md-muted);
   text-decoration: line-through;
 }

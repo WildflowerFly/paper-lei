@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test'
+import { openSampleDocuments } from './sample-documents'
 
 test('updates the isolated preview after editing and strips unsafe HTML', async ({ page }) => {
-  await page.goto('/')
+  await openSampleDocuments(page)
   const editor = page.locator('.cm-content')
   await editor.click()
   await page.keyboard.press('Control+A')
@@ -15,7 +16,7 @@ test('updates the isolated preview after editing and strips unsafe HTML', async 
 })
 
 test('does not let an older document render replace the active preview', async ({ page }) => {
-  await page.goto('/')
+  await openSampleDocuments(page)
   const editor = page.locator('.cm-content')
   await editor.click()
   await page.keyboard.press('Control+A')

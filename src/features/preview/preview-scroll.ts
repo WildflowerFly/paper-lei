@@ -29,6 +29,8 @@ export class PreviewScroll {
   private geometryDirty = false
   private origin?: ScrollPane
   private intent?: ScrollPane
+  private sourceScrollPending = false
+  private observedPreviewTop?: number
   private enabled = true
   private split = true
   private readonly unsubscribe: () => void
@@ -68,6 +70,9 @@ export class PreviewScroll {
 
   update(id: string | undefined, revision: number, html: string, blocks: SourceBlock[]) {
     if (!this.article) return
+    const preview = this.scroller('preview')
+    if (preview && this.documentId) this.rememberPreviewPosition(preview.scrollTop)
+    if (this.documentId !== id) this.sourceScrollPending = false
     this.documentId = id
     this.revision = revision
     this.origin = undefined
@@ -78,6 +83,7 @@ export class PreviewScroll {
     )
     this.geometry = []
     this.article.innerHTML = html
+    this.observedPreviewTop = preview?.scrollTop
     this.invalidateGeometry()
   }
 
@@ -85,6 +91,7 @@ export class PreviewScroll {
     this.enabled = enabled
     this.split = split
     this.origin = undefined
+    this.sourceScrollPending = false
     this.guard.clear()
     this.invalidateGeometry()
   }
@@ -95,11 +102,22 @@ export class PreviewScroll {
     this.editor.revealLine(line, toLineExclusive)
   }
 
+  revealHeading(blockId: string, line: number) {
+    this.revealSource(line)
+    const target = this.article?.querySelector(`[data-source-block="${blockId}"]`)
+    const scroll = this.scroller('preview')
+    if (target && scroll?.clientHeight) {
+      this.writeScroll('preview', scroll.scrollTop + target.getBoundingClientRect().top - 16)
+    }
+  }
+
   detach() {
     window.cancelAnimationFrame(this.frame)
     this.frame = 0
     this.origin = undefined
     this.intent = undefined
+    this.sourceScrollPending = false
+    this.observedPreviewTop = undefined
     this.guard.clear()
     this.observer.disconnect()
     if (this.source) this.bindIntent(this.source, this.onSourceIntent, false)
@@ -131,6 +149,7 @@ export class PreviewScroll {
   private readonly onPreviewScroll = () => this.onScroll('preview')
 
   private noteIntent(pane: ScrollPane) {
+    if (pane === 'source') this.sourceScrollPending = false
     this.guard.clear(pane)
     this.intent = pane
     if (this.origin !== pane) this.origin = undefined
@@ -144,6 +163,7 @@ export class PreviewScroll {
   private onScroll(pane: ScrollPane) {
     const element = this.scroller(pane)
     if (!element?.clientHeight || this.guard.consume(pane, element.scrollTop)) return
+    if (pane === 'source' && this.sourceScrollPending) return
     if (this.intent && this.intent !== pane) return
     if (pane === 'preview' && this.geometryDirty && this.intent !== 'preview') return
     this.origin = pane
@@ -163,6 +183,13 @@ export class PreviewScroll {
     this.frame = 0
     const preview = this.scroller('preview')
     if (preview?.clientHeight && this.article?.clientWidth) {
+      if (
+        this.intent !== 'source' &&
+        this.observedPreviewTop !== undefined &&
+        Math.abs(preview.scrollTop - this.observedPreviewTop) > 1
+      ) {
+        this.origin = 'preview'
+      }
       if (this.geometryDirty) {
         this.geometryDirty = false
         this.measure(preview.scrollTop)
@@ -175,11 +202,8 @@ export class PreviewScroll {
         }
       }
       if (this.canSync() && this.origin === 'source') this.syncFromSource()
-      if ((this.origin || this.geometry.length) && this.documentId) {
-        const anchor =
-          preview.scrollTop <= 1 ? 'top' : findPreviewAnchor(this.geometry, preview.scrollTop)
-        if (anchor) this.positions.set(this.documentId, anchor)
-      }
+      this.rememberPreviewPosition(preview.scrollTop)
+      this.observedPreviewTop = preview.scrollTop
       if (this.canSync() && this.origin === 'preview') this.syncFromPreview(preview.scrollTop)
     }
     this.intent = undefined
@@ -195,6 +219,12 @@ export class PreviewScroll {
       this.editor.activeDocument() === this.documentId &&
       this.editor.get(this.documentId)?.revision === this.revision
     )
+  }
+
+  private rememberPreviewPosition(scrollTop: number) {
+    if (!this.documentId || !this.geometry.length) return
+    const anchor = scrollTop <= 1 ? 'top' : findPreviewAnchor(this.geometry, scrollTop)
+    if (anchor) this.positions.set(this.documentId, anchor)
   }
 
   private measure(scrollTop: number) {
@@ -229,8 +259,9 @@ export class PreviewScroll {
       return
     }
     const anchor = findPreviewAnchor(this.geometry, scrollTop)
-    const target = anchor && this.editor.scrollTopForSourceLine(anchor.sourceLine)
-    if (typeof target === 'number') this.writeScroll('source', target)
+    if (!anchor) return
+    this.sourceScrollPending = true
+    this.editor.scrollToSourceLine(anchor.sourceLine)
   }
 
   private writeScroll(pane: ScrollPane, position: number) {
@@ -239,6 +270,7 @@ export class PreviewScroll {
     const top = clampScroll(position, element.scrollHeight - element.clientHeight)
     if (Math.abs(element.scrollTop - top) <= 1) return
     element.scrollTop = top
+    if (pane === 'preview') this.observedPreviewTop = element.scrollTop
     this.guard.expect(pane, element.scrollTop)
   }
 }

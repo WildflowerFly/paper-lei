@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
+import { openSampleDocuments } from './sample-documents'
 
 async function enterText(page: Page, text: string) {
-  await page.goto('/')
+  await openSampleDocuments(page)
   await page.locator('.cm-content').click()
   await page.keyboard.press('Control+A')
   await page.keyboard.insertText(text)
@@ -36,7 +37,10 @@ test('opens the source from preview and undoes both replacement operations indep
   page,
 }, info) => {
   await enterText(page, 'item item item')
-  await page.getByRole('combobox', { name: '文档布局' }).selectOption('preview')
+  await page
+    .getByRole('group', { name: '文档布局' })
+    .getByRole('button', { name: '仅预览' })
+    .click()
   await page.keyboard.press('Control+H')
   const keyword = page.getByRole('textbox', { name: '查找关键词' })
   await expect(keyword).toBeFocused()

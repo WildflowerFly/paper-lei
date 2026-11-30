@@ -8,8 +8,6 @@ export type CommandId =
   | 'file.saveAll'
   | 'file.saveAs'
   | 'file.export'
-  | 'file.print'
-  | 'file.close'
   | 'edit.undo'
   | 'edit.redo'
   | 'edit.cut'
@@ -41,7 +39,6 @@ export type CommandId =
   | 'tools.quickOpen'
   | 'tools.copyMarkdown'
   | 'tools.copyHtml'
-  | 'tools.settings'
   | 'help.shortcuts'
   | 'help.about'
   | 'help.licenses'
@@ -76,15 +73,7 @@ export const commands: CommandDefinition[] = [
     requiresDocument: true,
   },
   { id: 'file.saveAs', menu: 'file', label: '另存为', requiresDocument: true },
-  { id: 'file.export', menu: 'file', label: '导出', requiresDocument: true },
-  {
-    id: 'file.print',
-    menu: 'file',
-    label: '打印',
-    shortcut: 'Ctrl+Shift+P',
-    requiresDocument: true,
-  },
-  { id: 'file.close', menu: 'file', label: '关闭标签', shortcut: 'Ctrl+W', requiresDocument: true },
+  { id: 'file.export', menu: 'file', label: '导出 PDF', requiresDocument: true },
   { id: 'edit.undo', menu: 'edit', label: '撤销', shortcut: 'Ctrl+Z', requiresDocument: true },
   { id: 'edit.redo', menu: 'edit', label: '重做', shortcut: 'Ctrl+Y', requiresDocument: true },
   { id: 'edit.cut', menu: 'edit', label: '剪切', requiresDocument: true },
@@ -116,7 +105,6 @@ export const commands: CommandDefinition[] = [
   { id: 'tools.quickOpen', menu: 'tools', label: '快速打开', shortcut: 'Ctrl+P' },
   { id: 'tools.copyMarkdown', menu: 'tools', label: '复制 Markdown', requiresDocument: true },
   { id: 'tools.copyHtml', menu: 'tools', label: '复制渲染 HTML', requiresDocument: true },
-  { id: 'tools.settings', menu: 'tools', label: '设置' },
   { id: 'help.shortcuts', menu: 'help', label: '快捷键说明' },
   { id: 'help.about', menu: 'help', label: '关于' },
   { id: 'help.licenses', menu: 'help', label: '版本与开源许可证' },
