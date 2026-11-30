@@ -7,10 +7,10 @@ test('raw HTML cannot supply scripts, resources, styles, navigation or source ma
   page.on('request', (request) => {
     if (new URL(request.url()).origin !== 'http://127.0.0.1:1420') external.push(request.url())
   })
-  await page.goto('/security-probe.html')
+  await page.goto('/tests/probes/security-probe.html')
   const result = await page.evaluate(async () => {
     const { safetyProbe } = window as unknown as {
-      safetyProbe: typeof import('../../src/services/render-safety')
+      safetyProbe: typeof import('../../src/features/preview/render-safety')
     }
     const payload =
       '<script>parent.pwned=true</script><img src="https://example.invalid/track"><a href="javascript:alert(1)">link</a><base href="https://example.invalid"><meta http-equiv="refresh" content="0;url=https://example.invalid"><span style="position:fixed" class="katex" id="clobber" data-source-line="999" onclick="alert(1)">text</span><svg><foreignObject>bad</foreignObject></svg>'
@@ -37,10 +37,10 @@ test('raw HTML cannot supply scripts, resources, styles, navigation or source ma
 test('formula output and SVG remain readable across distinct sanitization policies', async ({
   page,
 }) => {
-  await page.goto('/security-probe.html')
+  await page.goto('/tests/probes/security-probe.html')
   const result = await page.evaluate(() => {
     const { safetyProbe } = window as unknown as {
-      safetyProbe: typeof import('../../src/services/render-safety') & {
+      safetyProbe: typeof import('../../src/features/preview/render-safety') & {
         katex: typeof import('katex')
       }
     }

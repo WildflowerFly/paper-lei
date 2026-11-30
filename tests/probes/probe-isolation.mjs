@@ -24,7 +24,7 @@ try {
     const pages = await fetch('http://127.0.0.1:19343/json/list')
       .then((result) => result.json())
       .catch(() => [])
-    page = pages.find((page) => page.url.includes('/security-probe.html'))
+    page = pages.find((page) => new URL(page.url).pathname === '/tests/probes/security-probe.html')
   }
   if (!page) throw Error('native host did not become ready')
   socket = new WebSocket(page.webSocketDebuggerUrl)

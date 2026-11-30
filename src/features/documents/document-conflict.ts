@@ -1,4 +1,4 @@
-import type { OpenDocument } from '../types/ipc'
+import type { OpenDocument } from '../../platform/tauri/file-ipc'
 
 export type ConflictReason = 'modified' | 'missing' | 'replaced' | 'unavailable'
 

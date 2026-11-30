@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, useTemplateRef, watch } from 'vue'
-import type { EditorRegistry } from '../../services/editor-registry'
+import type { EditorRegistry } from './editor-registry'
 
 const props = withDefaults(
   defineProps<{

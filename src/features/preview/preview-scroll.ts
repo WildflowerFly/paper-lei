@@ -1,4 +1,4 @@
-import type { EditorRegistry } from './editor-registry'
+import type { EditorRegistry } from '../editor/editor-registry'
 import type { SourceBlock } from './markdown-renderer'
 import {
   clampScroll,

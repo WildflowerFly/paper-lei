@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createFileIpc, type AuthorizationToken, type TextMetadata } from './ipc'
+import { createFileIpc, type AuthorizationToken, type TextMetadata } from './file-ipc'
 
 describe('file IPC contract', () => {
   it('accepts only a token and relative operation path', async () => {

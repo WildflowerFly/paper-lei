@@ -1,5 +1,5 @@
 import mermaid from 'mermaid'
-import { sanitizeDiagram } from '../services/render-safety'
+import { sanitizeDiagram } from '../../src/features/preview/render-safety'
 
 interface RenderRequest {
   nonce: string

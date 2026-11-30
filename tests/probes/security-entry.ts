@@ -5,7 +5,7 @@ import {
   sanitizeRawHtml,
   sanitizeFormula,
   sanitizeDiagram,
-} from '../services/render-safety'
+} from '../../src/features/preview/render-safety'
 
 Object.assign(window, {
   safetyProbe: { attachPreview, sanitizeRawHtml, sanitizeFormula, sanitizeDiagram, katex },

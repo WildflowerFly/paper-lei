@@ -32,24 +32,23 @@ mod native {
             .join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&output)?;
         println!("Output: {}", output.display());
-        let mut context = tauri::generate_context!();
-        context.config_mut().app.windows.clear();
+        let context = tauri::generate_context!("examples/probes/tauri.conf.json");
         let completed = Arc::new(AtomicBool::new(false));
         let builder =
             tauri::Builder::default().invoke_handler(tauri::generate_handler![business_probe]);
         let builder = builder.setup(move |app| {
             if mode == "host" {
                 let profile = PathBuf::from(std::env::var_os("STUDIO_RENDER_PROFILE").ok_or("profile required")?);
-                WebviewWindowBuilder::new(app, "host-probe", WebviewUrl::App("security-probe.html".into()))
+                WebviewWindowBuilder::new(app, "host-probe", WebviewUrl::App("tests/probes/security-probe.html".into()))
                     .title("响应性验证主窗口").data_directory(profile).visible(false).build()?;
                 return Ok(());
             }
             let finished = completed.clone();
             let timeout_app = app.handle().clone();
             std::thread::spawn(move || {std::thread::sleep(Duration::from_secs(30)); if !finished.load(Ordering::Acquire) {eprintln!("RENDER_PROCESS_TIMEOUT"); timeout_app.exit(2);}});
-            let mut window = WebviewWindowBuilder::new(app, "render-probe", WebviewUrl::App("render-probe.html".into()))
+            let mut window = WebviewWindowBuilder::new(app, "render-probe", WebviewUrl::App("tests/probes/render-probe.html".into()))
                 .title("无权限 Mermaid 原型").visible(false)
-                .on_navigation(|url| url.host_str() == Some("tauri.localhost") && url.path() == "/render-probe.html");
+                .on_navigation(|url| url.host_str() == Some("tauri.localhost") && url.path() == "/tests/probes/render-probe.html");
             if let Some(profile) = std::env::var_os("STUDIO_RENDER_PROFILE") {window = window.data_directory(PathBuf::from(profile));}
             let started = AtomicBool::new(false);
             window.on_page_load(move |window, payload| {

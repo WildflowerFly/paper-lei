@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PaperLei Render Probe",
+  "identifier": "io.github.paper-lei.render-probe",
+  "build": {
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../../../.tmp/probes"
+  },
+  "app": {
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify'
-import markdownStyles from '../styles/markdown.css?inline'
+import markdownStyles from '../../styles/markdown.css?inline'
 
 const rawTags = [
   'h1',

@@ -4,7 +4,7 @@ import UiButton from './components/ui/UiButton.vue'
 import UiDialog from './components/ui/UiDialog.vue'
 import UiIcon from './components/ui/UiIcon.vue'
 import UiTooltip from './components/ui/UiTooltip.vue'
-import MarkdownEditor from './components/editor/MarkdownEditor.vue'
+import MarkdownEditor from './features/editor/MarkdownEditor.vue'
 import {
   commandIsEnabled,
   commandMenus,
@@ -12,28 +12,32 @@ import {
   type CommandDefinition,
   type CommandId,
   type CommandMenu,
-} from './services/commands'
+} from './features/workbench/commands'
 import {
   applyTheme,
   normalizeWindowBounds,
   useSettingsStore,
   type LayoutMode,
   type ThemePreference,
-} from './services/settings'
-import { EditorRegistry } from './services/editor-registry'
-import { createPreviewDocument } from './services/render-safety'
-import { RenderScheduler, type RenderResult, type SourceBlock } from './services/markdown-renderer'
-import { SourceMapService } from './services/source-map'
-import { PreviewScroll } from './services/preview-scroll'
-import { PreviewEditing, setFenceLanguage } from './services/preview-editing'
-import { DocumentStatsScheduler, type DocumentStats } from './services/document-stats'
-import { SaveCoordinator, type SaveStatus } from './services/save-coordinator'
-import { createFileIpc, type OpenDocument, type TauriInvoke } from './types/ipc'
+} from './features/workbench/settings'
+import { EditorRegistry } from './features/editor/editor-registry'
+import { createPreviewDocument } from './features/preview/render-safety'
+import {
+  RenderScheduler,
+  type RenderResult,
+  type SourceBlock,
+} from './features/preview/markdown-renderer'
+import { SourceMapService } from './features/preview/source-map'
+import { PreviewScroll } from './features/preview/preview-scroll'
+import { PreviewEditing, setFenceLanguage } from './features/preview/preview-editing'
+import { DocumentStatsScheduler, type DocumentStats } from './features/documents/document-stats'
+import { SaveCoordinator, type SaveStatus } from './features/documents/save-coordinator'
+import { createFileIpc, type OpenDocument, type TauriInvoke } from './platform/tauri/file-ipc'
 import {
   createConflictSession,
   diskVersionChanged,
   type ConflictSession,
-} from './services/document-conflict'
+} from './features/documents/document-conflict'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
 type NavTab = 'files' | 'outline'

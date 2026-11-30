@@ -1,6 +1,6 @@
 import { isolateHistory } from '@codemirror/commands'
 import { EditorSelection, type EditorState, type TransactionSpec } from '@codemirror/state'
-import type { CommandId } from './commands'
+import type { CommandId } from '../workbench/commands'
 
 export type FormatCommand = Extract<CommandId, `format.${string}`>
 
