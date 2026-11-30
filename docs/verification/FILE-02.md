@@ -21,7 +21,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked                       �
 pnpm format:check                                                              通过
 pnpm lint                                                                      通过
 pnpm typecheck                                                                 通过
-pnpm exec vitest run src/types/ipc.test.ts                                     通过：2 个 IPC 契约测试
+pnpm exec vitest run src/platform/tauri/file-ipc.test.ts                         通过：2 个 IPC 契约测试
 ```
 
 Rust 单元测试覆盖 UTF-8 BOM、混合 LF/CRLF/CR、末尾换行、非法 UTF-8 拒绝，以及 `.markdown` 文件读取、元数据回传、编码往返和身份授权复用；前端编辑器单测覆盖只读文档拒绝编辑。桌面原生文件选择框尚未进行人工交互验收；此记录不代表系统关联、拖放或 Windows 安装包验证。

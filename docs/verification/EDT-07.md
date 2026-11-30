@@ -8,6 +8,6 @@
 
 ## 执行与结果
 
-本机 Windows 上运行 `pnpm exec vitest run src/services/document-stats.test.ts src/services/editor-registry.test.ts`，6 项通过。使用 Playwright Chromium 运行 `pnpm exec playwright test tests/e2e/status-bar.spec.ts --workers=2`，3 项通过，覆盖中文、英文、Emoji、换行、快速编辑、标签切换、未命名文档状态与浅深主题。原生保存及冲突状态待 M3 文件任务接入，此处仅显示编辑会话的保存状态。
+本机 Windows 上运行 `pnpm exec vitest run src/features/documents/document-stats.test.ts src/features/editor/editor-registry.test.ts`，6 项通过。使用 Playwright Chromium 运行 `pnpm exec playwright test tests/e2e/status-bar.spec.ts --workers=2`，3 项通过，覆盖中文、英文、Emoji、换行、快速编辑、标签切换、未命名文档状态与浅深主题。原生保存及冲突状态待 M3 文件任务接入，此处仅显示编辑会话的保存状态。
 
 [浅色截图](./EDT-07/light.png) · [深色截图](./EDT-07/dark.png)

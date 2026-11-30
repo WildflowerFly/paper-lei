@@ -5,14 +5,14 @@
 ## 验证入口
 
 ```powershell
-pnpm build
+pnpm build:probes
 cargo build --locked --manifest-path src-tauri/Cargo.toml --example render_probe --features tauri/custom-protocol
 cargo run --locked --manifest-path src-tauri/Cargo.toml --example render_probe --features tauri/custom-protocol -- all
 ```
 
 `invalid` / `oversize` / `stall` 替换末尾 `all`，分别验证无效语法、100KB 以上源码及无法自行返回的同步循环。原型输出 `.tmp/render-probe/<随机任务>/result-N.json`，结果绑定 UUID nonce。GNU 工具链直接运行时将 `src-tauri/target/debug` 加入 PATH。
 
-`node scripts/probe-isolation.mjs` 启动独立原生 host 和 stall 进程，各用独立 WebView2 数据目录；用本地 CDP 反复修改 host 输入，监督 stall 退出。临时调试端口仅由测试进程环境开启。原生结果保存在 `.tmp/isolation/result.json`。
+`node tests/probes/probe-isolation.mjs` 启动独立原生 host 和 stall 进程，各用独立 WebView2 数据目录；用本地 CDP 反复修改 host 输入，监督 stall 退出。临时调试端口仅由测试进程环境开启。原生结果保存在 `.tmp/isolation/result.json`。探针页面单独构建到 `.tmp/probes/`，不会进入正式应用的 `dist/`。
 
 ## 结果与边界
 

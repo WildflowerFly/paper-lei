@@ -18,7 +18,7 @@
 cargo fmt --manifest-path src-tauri/Cargo.toml --check       通过
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings  通过
 cargo test --manifest-path src-tauri/Cargo.toml --locked     通过：6 个授权/资源测试、15 个保存测试、1 个窗口 capability 测试
-pnpm exec vitest run src/types/ipc.test.ts                   通过：1 个类型化 IPC 契约测试
+pnpm exec vitest run src/platform/tauri/file-ipc.test.ts     通过：1 个类型化 IPC 契约测试
 pnpm typecheck                                               通过
 ```
 

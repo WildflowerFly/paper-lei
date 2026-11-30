@@ -13,8 +13,9 @@
 
 ## 执行命令与结果
 
+先按 [本地构建说明](../../README.md#本地构建)配置工具链。
+
 ```powershell
-. ./.tmp/toolchain.ps1
 pnpm check
 ```
 
@@ -35,9 +36,9 @@ pnpm check
 
 ## 证据
 
-- `src/services/markdown-renderer.ts`
-- `src/services/markdown.worker.ts`
-- `src/services/markdown-renderer.test.ts`
+- `src/features/preview/markdown-renderer.ts`
+- `src/features/preview/markdown.worker.ts`
+- `src/features/preview/markdown-renderer.test.ts`
 - `tests/e2e/render.spec.ts`
 - `pnpm check` 输出（2026-11-19）
 

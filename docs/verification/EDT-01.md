@@ -39,9 +39,9 @@ pnpm exec playwright test tests/e2e/layout.spec.ts tests/e2e/commands.spec.ts te
 
 ## 证据
 
-- `src/services/editor-registry.ts`
-- `src/services/editor-registry.test.ts`
-- `src/components/editor/MarkdownEditor.vue`
+- `src/features/editor/editor-registry.ts`
+- `src/features/editor/editor-registry.test.ts`
+- `src/features/editor/MarkdownEditor.vue`
 - `tests/e2e/editor.spec.ts`
 - `pnpm check` 输出（2026-11-19）
 

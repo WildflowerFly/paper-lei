@@ -22,7 +22,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-win
 pnpm format:check                                                                       通过
 pnpm lint                                                                               通过
 pnpm typecheck                                                                          通过
-pnpm exec vitest run src/types/ipc.test.ts src/services/editor-registry.test.ts src/services/save-coordinator.test.ts src/App.test.ts 通过：11 项
+pnpm exec vitest run src/platform/tauri/file-ipc.test.ts src/features/editor/editor-registry.test.ts src/features/documents/save-coordinator.test.ts src/App.test.ts 通过：11 项
 ```
 
 Rust FND-03 原生测试覆盖正常替换、外部写入、最后窗口竞态、原子替换、删除、占用、模拟满盘、进程终止和回收站恢复；本任务新增授权版本快照和保存 IPC。前端单测覆盖 800ms 防抖、输入中继续编辑、同文档串行队列、冲突暂停和手动重试。真实桌面人工保存对话框、系统关联和拖放仍属于 `WIN-01`，不在本任务验收范围内。

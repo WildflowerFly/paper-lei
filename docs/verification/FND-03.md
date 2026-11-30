@@ -9,7 +9,9 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --test safe_save
 pnpm check
 ```
 
-原型位于 `src-tauri/src/prototypes/safe_save.rs`，无 IPC，可在不启动 WebView 的情况下实测。15 个原生测试入口通过（其中一个是进程终止测试助手）。
+请通过 Cargo 运行原生集成测试。Windows 测试程序链接与应用相同的资源清单以启用 Common Controls v6；若缺少清单，Tauri 的控件依赖可能让测试在启动前报 `0xC0000139`（找不到 `TaskDialogIndirect` 入口点）。
+
+原型现位于 `src-tauri/src/documents/safe_save.rs`，无 IPC，可在不启动 WebView 的情况下实测。15 个原生测试入口通过（其中一个是进程终止测试助手）。
 
 | 注入/场景                  | 实测结果                                                                                                    |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------- |
