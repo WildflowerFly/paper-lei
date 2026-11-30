@@ -34,6 +34,7 @@
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "dompurify": "^3.4.18",
+    "highlight.js": "11.11.1",
     "katex": "~0.16.47",
     "markdown-it": "^15.0.3",
     "markdown-it-footnote": "4.0.0",

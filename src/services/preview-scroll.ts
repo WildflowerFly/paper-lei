@@ -89,10 +89,10 @@ export class PreviewScroll {
     this.invalidateGeometry()
   }
 
-  revealSource(line: number) {
+  revealSource(line: number, toLineExclusive = line + 1) {
     if (this.origin === 'source') this.origin = undefined
     this.noteIntent('preview')
-    this.editor.revealLine(line)
+    this.editor.revealLine(line, toLineExclusive)
   }
 
   detach() {

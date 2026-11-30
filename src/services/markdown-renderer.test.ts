@@ -4,7 +4,9 @@ import { renderMarkdown, RenderScheduler } from './markdown-renderer'
 describe('markdown renderer', () => {
   it('renders Markdown and returns source line ranges', () => {
     const result = renderMarkdown('# 标题\n\n正文 **加粗**')
-    expect(result.html).toContain('<h1 id="标题" data-source-block="block-0">')
+    expect(result.html).toContain(
+      `<h1 id="标题" data-source-block="block-0" data-source-proof="${result.sourceProof}">`,
+    )
     expect(result.html).toContain('<strong>加粗</strong>')
     expect(result.blocks[0]).toMatchObject({ fromLine: 0, toLineExclusive: 1 })
     expect(result.blocks[1]).toMatchObject({ fromLine: 2, toLineExclusive: 3 })
@@ -14,6 +16,20 @@ describe('markdown renderer', () => {
     const result = renderMarkdown('a\nb\n\n| a | b |\n| - | - |\n| 1 | 2 |')
     expect(result.html).toContain('a\nb')
     expect(result.html).toContain('<table>')
+  })
+
+  it('highlights labeled code and recognizable code without executing it', () => {
+    const result = renderMarkdown(
+      '```py\ndef run():\n    return "<script>"\n```\n\n```\n#include <stdio.h>\nint main() { return 0; }\n```\n\n```text\ndef plain():\n```',
+    )
+    expect(result.blocks.map((block) => block.highlightedLanguage)).toEqual([
+      'python',
+      'c',
+      undefined,
+    ])
+    expect(result.html).toContain('hljs-keyword')
+    expect(result.html).toContain('&lt;script&gt;')
+    expect(result.html).not.toContain('<script>')
   })
 
   it('keeps content anchors across insertions and distinguishes duplicate blocks', () => {

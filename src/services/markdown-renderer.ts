@@ -2,6 +2,7 @@ import MarkdownIt, { type MarkdownIt as MarkdownItInstance, type Token } from 'm
 import footnote from 'markdown-it-footnote'
 import taskLists from 'markdown-it-task-lists'
 import { sanitizeRawHtml } from './render-safety'
+import { highlightCode } from './code-highlight'
 
 export type SourceBlock = {
   blockId: string
@@ -9,11 +10,14 @@ export type SourceBlock = {
   toLineExclusive: number
   kind: string
   scrollKey?: string
+  fenceLanguage?: string
+  highlightedLanguage?: string
 }
 
 export type RawRenderResult = {
   html: string
   blocks: SourceBlock[]
+  sourceProof?: string
 }
 
 export type RenderRequest = {
@@ -85,30 +89,37 @@ function hashBlock(source: string[], start: number, end: number) {
   return (hash >>> 0).toString(36)
 }
 
-function collectBlocks(tokens: Token[], source: string) {
+type RenderEnvironment = { sourceProof: string; highlights: Map<Token, string> }
+
+function collectBlocks(tokens: Token[], source: string, env: RenderEnvironment) {
   const blocks: SourceBlock[] = []
   const lines = source.split(/\r\n?|\n/)
   const occurrences = new Map<string, number>()
   let blockIndex = 0
+  let highlightBudget = 120_000
   for (const token of tokens) {
     if (!token.map || token.hidden || !isMappedToken(token)) continue
     const blockId = `block-${blockIndex++}`
-    const target =
-      token.type === 'heading_open' ||
-      token.type === 'paragraph_open' ||
-      token.type === 'bullet_list_open' ||
-      token.type === 'ordered_list_open' ||
-      token.type === 'blockquote_open' ||
-      token.type === 'table_open'
-        ? token
-        : null
-    if (target) target.attrSet('data-source-block', blockId)
-    else if (token.type === 'fence') token.attrSet('data-source-block', blockId)
+    token.attrSet('data-source-block', blockId)
     const block: SourceBlock = {
       blockId,
       fromLine: token.map[0],
       toLineExclusive: token.map[1],
       kind: token.type,
+    }
+    if (token.type === 'fence') {
+      block.fenceLanguage = token.info.trim().split(/\s+/)[0] ?? ''
+      const highlight =
+        token.content.length <= highlightBudget
+          ? highlightCode(token.content, block.fenceLanguage)
+          : undefined
+      highlightBudget = Math.max(0, highlightBudget - token.content.length)
+      if (highlight) {
+        block.highlightedLanguage = highlight.language
+        env.highlights.set(token, highlight.html)
+      }
+    } else if (token.type !== 'table_open') {
+      token.attrSet('data-source-proof', env.sourceProof)
     }
     if (token.level === 0) {
       const fingerprint = `${token.type}:${hashBlock(lines, block.fromLine, block.toLineExclusive)}`
@@ -131,25 +142,32 @@ markdown.renderer.rules.heading_open = (tokens, index, options, _env, slf) => {
 }
 
 markdown.renderer.rules.table_close = () => '</table></div>'
-markdown.renderer.rules.table_open = (tokens, index) => {
+markdown.renderer.rules.table_open = (tokens, index, _options, env) => {
+  const context = env as RenderEnvironment | undefined
   const blockId = tokens[index]?.attrGet('data-source-block')
-  return `<div class="table-scroll"${blockId ? ` data-source-block="${blockId}"` : ''}><table>`
+  return `<div class="table-scroll"${blockId && context ? ` data-source-block="${blockId}" data-source-proof="${context.sourceProof}"` : ''}><table>`
 }
-const defaultFenceRenderer = markdown.renderer.rules.fence ?? (() => '')
-markdown.renderer.rules.fence = (tokens, index, options, _env, slf) => {
+markdown.renderer.rules.fence = (tokens, index, _options, env) => {
+  const context = env as RenderEnvironment | undefined
   const token = tokens[index]
   if (!token) return ''
-  const info = defaultFenceRenderer(tokens, index, options, _env, slf)
-  if (!info) return ''
   const blockId = token.attrGet('data-source-block')
-  return blockId ? info.replace('<pre>', `<pre data-source-block="${blockId}">`) : info
+  const highlighted = context?.highlights.get(token)
+  const language = token.info.trim().split(/\s+/)[0] ?? ''
+  return `<pre${blockId && context ? ` data-source-block="${blockId}" data-source-proof="${context.sourceProof}"` : ''}><code${language ? ` class="language-${markdown.utils.escapeHtml(language)}"` : ''}>${highlighted ?? markdown.utils.escapeHtml(token.content)}</code></pre>\n`
 }
 
 export function renderMarkdown(source: string): RawRenderResult {
-  const tokens = markdown.parse(source, {})
+  const values = globalThis.crypto.getRandomValues(new Uint32Array(4))
+  const env: RenderEnvironment = { sourceProof: values.join('-'), highlights: new Map() }
+  const tokens = markdown.parse(source, env)
   addHeadingAnchors(tokens)
-  const blocks = collectBlocks(tokens, source)
-  return { html: markdown.renderer.render(tokens, markdown.options, {}), blocks }
+  const blocks = collectBlocks(tokens, source, env)
+  return {
+    html: markdown.renderer.render(tokens, markdown.options, env),
+    blocks,
+    sourceProof: env.sourceProof,
+  }
 }
 
 type WorkerMessage = { id: number; source: string }

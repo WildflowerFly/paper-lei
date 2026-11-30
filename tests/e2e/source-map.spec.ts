@@ -13,7 +13,7 @@ test('clicking a mapped preview block reveals its source line without editing', 
 
   const preview = page.frameLocator('iframe[title="隔离的 Markdown 预览"]')
   await expect(preview.locator('[data-source-block="block-1"]')).toHaveText('Paragraph to locate')
-  await expect(preview.locator('[data-source-block]')).toHaveCount(5)
+  await expect(preview.locator('[data-source-block]')).toHaveCount(4)
   await expect(preview.locator('pre')).toHaveAttribute('data-source-block', 'block-3')
   const before = await editor.textContent()
 

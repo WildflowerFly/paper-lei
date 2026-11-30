@@ -28,7 +28,7 @@ import {
 import { formatSelection, type FormatCommand } from './editor-format'
 import { documentSearch, showDocumentSearch } from './editor-search'
 
-const setSourceHighlight = StateEffect.define<{ from: number } | null>()
+const setSourceHighlight = StateEffect.define<number[] | null>()
 const sourceHighlight = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(value, transaction) {
@@ -36,9 +36,11 @@ const sourceHighlight = StateField.define<DecorationSet>({
     for (const effect of transaction.effects) {
       if (!effect.is(setSourceHighlight)) continue
       next = effect.value
-        ? Decoration.set([
-            Decoration.line({ class: 'cm-source-highlight' }).range(effect.value.from),
-          ])
+        ? Decoration.set(
+            effect.value.map((from) =>
+              Decoration.line({ class: 'cm-source-highlight' }).range(from),
+            ),
+          )
         : Decoration.none
     }
     return next
@@ -92,6 +94,7 @@ export class EditorRegistry {
   private readonly sessions = new Map<string, EditorSession>()
   private activeId: string | null = null
   private view: EditorView | null = null
+  private readonly highlightTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private options: EditorOptions = {}
   private readonly listeners = new Set<(change: EditorChange) => void>()
   private readonly scrollListeners = new Set<(id: string) => void>()
@@ -253,19 +256,29 @@ export class EditorRegistry {
     this.view.focus()
   }
 
-  revealLine(line: number) {
+  revealLine(line: number, toLineExclusive = line + 1) {
     if (!this.view || !this.activeId) return false
-    const documentLine = Math.min(this.view.state.doc.lines, Math.max(1, line + 1))
-    const from = this.view.state.doc.line(documentLine).from
-    const to = this.view.state.doc.line(documentLine).to
-    this.view.dispatch({
+    const id = this.activeId
+    const doc = this.view.state.doc
+    const documentLine = Math.min(doc.lines, Math.max(1, line + 1))
+    const { from, to } = doc.line(documentLine)
+    const lineStarts = []
+    for (let number = documentLine; number <= Math.min(doc.lines, toLineExclusive); number++) {
+      lineStarts.push(doc.line(number).from)
+    }
+    this.dispatch(id, {
       selection: { anchor: from, head: to },
-      effects: [setSourceHighlight.of({ from })],
+      effects: setSourceHighlight.of(lineStarts),
       scrollIntoView: true,
     })
-    window.setTimeout(() => {
-      if (this.view && this.activeId) this.view.dispatch({ effects: setSourceHighlight.of(null) })
-    }, 900)
+    clearTimeout(this.highlightTimers.get(id))
+    this.highlightTimers.set(
+      id,
+      setTimeout(() => {
+        this.highlightTimers.delete(id)
+        if (this.has(id)) this.dispatch(id, { effects: setSourceHighlight.of(null) })
+      }, 2200),
+    )
     return true
   }
 
@@ -297,6 +310,8 @@ export class EditorRegistry {
   }
 
   destroy() {
+    for (const timer of this.highlightTimers.values()) clearTimeout(timer)
+    this.highlightTimers.clear()
     if (this.activeId && this.view)
       this.require(this.activeId).scrollTop = this.view.scrollDOM.scrollTop
     if (this.view) this.view.scrollDOM.removeEventListener('scroll', this.handleScroll)

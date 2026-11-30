@@ -22,9 +22,10 @@ import {
 } from './services/settings'
 import { EditorRegistry } from './services/editor-registry'
 import { createPreviewDocument } from './services/render-safety'
-import { RenderScheduler, type RenderResult } from './services/markdown-renderer'
+import { RenderScheduler, type RenderResult, type SourceBlock } from './services/markdown-renderer'
 import { SourceMapService } from './services/source-map'
 import { PreviewScroll } from './services/preview-scroll'
+import { PreviewEditing, setFenceLanguage } from './services/preview-editing'
 import { DocumentStatsScheduler, type DocumentStats } from './services/document-stats'
 import { SaveCoordinator, type SaveStatus } from './services/save-coordinator'
 import { createFileIpc, type OpenDocument, type TauriInvoke } from './types/ipc'
@@ -104,7 +105,35 @@ const saveCoordinator = new SaveCoordinator((documentId, status, error) => {
     }
   }
 })
-let previewResult: Pick<RenderResult, 'documentId' | 'revision' | 'html' | 'blocks'> | undefined
+type PreviewResult = Pick<
+  RenderResult,
+  'documentId' | 'revision' | 'html' | 'blocks' | 'sourceProof'
+>
+let previewResult: PreviewResult | undefined
+const previewEditing = new PreviewEditing({
+  read(snapshot, block) {
+    return editablePreviewRange(snapshot, block)?.text
+  },
+  write(snapshot, block, mode, value) {
+    const range = editablePreviewRange(snapshot, block)
+    if (!range) return '源码已变化或文档只读。可复制草稿，取消后再编辑。'
+    if (mode === 'language') {
+      const firstLine = range.doc.line(block.fromLine + 1)
+      const updated = setFenceLanguage(firstLine.text, value)
+      if (updated === undefined) return '无法定位代码围栏。'
+      if (updated !== firstLine.text) {
+        editorRegistry.dispatch(snapshot.documentId, {
+          changes: { from: firstLine.from, to: firstLine.to, insert: updated },
+        })
+      }
+    } else if (value !== range.text) {
+      editorRegistry.dispatch(snapshot.documentId, {
+        changes: { from: range.from, to: range.to, insert: value },
+      })
+    }
+  },
+  refresh: () => updatePreview(),
+})
 const stopEditorSubscription = editorRegistry.subscribe(({ id, dirty }) => {
   const tab = tabs.value.find((item) => item.id === id)
   if (tab) tab.modified = dirty
@@ -155,6 +184,7 @@ const stopRenderSubscription = renderScheduler.subscribe((result) => {
     documentId: result.documentId,
     revision: result.revision,
     blocks: result.blocks,
+    sourceProof: result.sourceProof,
     html: renderScheduler.sanitize(result.html),
   }
   updatePreview()
@@ -477,24 +507,51 @@ function handlePreviewClick(event: MouseEvent) {
   if (event.button !== 0) return
   const target = event.target as Element | null
   if (!target || typeof target.closest !== 'function') return
-  if (target.ownerDocument.getSelection()?.toString()) return
   const link = target.closest<HTMLAnchorElement>('a')
   if (link) {
     if (!link.getAttribute('href')?.startsWith('#')) event.preventDefault()
     return
   }
-  if (target.closest('button, input, img, summary, video, audio, [contenteditable="true"]')) return
+  if (target.ownerDocument.getSelection()?.toString()) return
+  if (target.closest('button, input, img, summary, video, audio, .preview-edit-panel')) return
   const block = target.closest<HTMLElement>('[data-source-block]') ?? findNearestMappedBlock(target)
   if (!block) return
-  const line = sourceMapService.getLine(block.dataset.sourceBlock ?? '')
+  const mapped = sourceMapService.getBlock(block.dataset.sourceBlock ?? '')
   if (
-    line === undefined ||
+    !mapped ||
     !activeTab.value ||
     previewResult?.documentId !== activeTab.value ||
     previewResult.revision !== editorRegistry.get(activeTab.value)?.revision
   )
     return
-  previewScroll.revealSource(line)
+  previewScroll.revealSource(mapped.fromLine, mapped.toLineExclusive)
+}
+
+function editablePreviewRange(
+  snapshot: Pick<PreviewResult, 'documentId' | 'revision'>,
+  block: SourceBlock,
+) {
+  const session = editorRegistry.get(snapshot.documentId)
+  if (
+    !session ||
+    snapshot.documentId !== activeTab.value ||
+    session.revision !== snapshot.revision ||
+    session.state.readOnly ||
+    activeDocument.value?.readOnly
+  )
+    return
+  const doc = session.state.doc
+  if (
+    block.fromLine < 0 ||
+    block.toLineExclusive > doc.lines ||
+    block.fromLine >= block.toLineExclusive
+  )
+    return
+  let last = block.toLineExclusive
+  while (last > block.fromLine + 1 && !doc.line(last).text.trim()) last--
+  const from = doc.line(block.fromLine + 1).from
+  const to = doc.line(last).to
+  return { doc, from, to, text: doc.sliceString(from, to) }
 }
 
 function findNearestMappedBlock(target: Element) {
@@ -523,6 +580,7 @@ function bindPreviewInteractions() {
 
 function updatePreview() {
   const result = previewResult?.documentId === activeTab.value ? previewResult : undefined
+  if (result && previewEditing.isEditing(result.documentId)) return
   sourceMapService.setBlocks(result?.blocks ?? [])
   previewScroll.update(
     result?.documentId,
@@ -530,6 +588,9 @@ function updatePreview() {
     result?.html ?? '',
     result?.blocks ?? [],
   )
+  const article =
+    previewFrame.value?.contentDocument?.querySelector<HTMLElement>('article.markdown-body')
+  if (article) previewEditing.decorate(article, result, !activeDocument.value?.readOnly)
 }
 
 function updatePreviewTheme() {
@@ -1343,7 +1404,8 @@ onBeforeUnmount(() => {
         tabindex="0"
       >
         <header class="pane-header">
-          <span id="preview-title">预览</span><span class="pane-hint">实时阅读</span>
+          <span id="preview-title">预览</span
+          ><span class="pane-hint">{{ activeDocument?.readOnly ? '只读' : '双击编辑' }}</span>
         </header>
         <iframe
           ref="previewFrame"
