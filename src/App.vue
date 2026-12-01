@@ -80,6 +80,10 @@ const desktopInvoke = (
 ).__TAURI_INTERNALS__?.invoke
 const fileIpc = desktopInvoke ? createFileIpc(desktopInvoke) : undefined
 const openingLaunchDocuments = ref(Boolean(fileIpc))
+const documentDragPreview = ref<{ name: string; count: number } | null>(null)
+const documentDragPoint = ref<{ x: number; y: number } | null>(null)
+let readingIncomingDocuments = false
+let incomingDocumentsQueued = false
 
 const shell = useTemplateRef('shell')
 const documentDeck = useTemplateRef('documentDeck')
@@ -1379,23 +1383,30 @@ async function chooseAndOpenDocuments() {
   }
 }
 
-async function openLaunchDocuments() {
+async function openPendingDocuments() {
   if (!fileIpc) return
-  try {
-    const { documents, errors } = await fileIpc.openLaunchDocuments()
-    for (const document of documents) openAuthorizedDocument(document)
-    if (errors.length) {
-      lastCommand.value = `无法打开启动文档：${describeOpenError(errors[0])}`
-    } else if (documents.length === 1 && documents[0]) {
-      lastCommand.value = `已打开 ${documents[0].name}`
-    } else if (documents.length) {
-      lastCommand.value = `已打开 ${documents.length} 个文件`
+  incomingDocumentsQueued = true
+  if (readingIncomingDocuments) return
+  readingIncomingDocuments = true
+  while (incomingDocumentsQueued) {
+    incomingDocumentsQueued = false
+    try {
+      const { documents, errors } = await fileIpc.openPendingDocuments()
+      for (const document of documents) openAuthorizedDocument(document)
+      if (errors.length) {
+        lastCommand.value = `无法打开文档：${describeOpenError(errors[0])}`
+      } else if (documents.length === 1 && documents[0]) {
+        lastCommand.value = `已打开 ${documents[0].name}`
+      } else if (documents.length) {
+        lastCommand.value = `已打开 ${documents.length} 个文件`
+      }
+    } catch (error) {
+      lastCommand.value = `无法打开文档：${describeOpenError(error)}`
+    } finally {
+      openingLaunchDocuments.value = false
     }
-  } catch (error) {
-    lastCommand.value = `无法打开启动文档：${describeOpenError(error)}`
-  } finally {
-    openingLaunchDocuments.value = false
   }
+  readingIncomingDocuments = false
 }
 
 async function chooseWorkspaceFolder() {
@@ -1682,6 +1693,9 @@ function onGlobalKeydown(event: KeyboardEvent) {
 let resizeObserver: ResizeObserver | undefined
 let resizeFrame: number | undefined
 let stopDocumentChanged: UnlistenFn | undefined
+let stopIncomingDocuments: UnlistenFn | undefined
+let stopDocumentDragPreview: UnlistenFn | undefined
+let stopDocumentDragPosition: UnlistenFn | undefined
 let stopCloseRequested: UnlistenFn | undefined
 function handleDocumentChanged(token: string) {
   const tab = tabs.value.find((item) => item.token === token)
@@ -1792,12 +1806,44 @@ onMounted(() => {
   scheduleActiveRender()
   if (activeTab.value) scheduleStats(activeTab.value)
   if (fileIpc) {
-    void openLaunchDocuments()
     void listen<string>('document-changed', (event) => handleDocumentChanged(event.payload))
       .then((unlisten) => {
         stopDocumentChanged = unlisten
       })
       .catch(() => {})
+    void listen<(typeof documentDragPreview)['value']>(
+      'document-drag-preview',
+      ({ payload }) => {
+        documentDragPreview.value = payload
+        documentDragPoint.value = null
+      },
+      { target: { kind: 'Webview', label: 'main' } },
+    )
+      .then((unlisten) => {
+        stopDocumentDragPreview = unlisten
+      })
+      .catch(() => {})
+    void listen<NonNullable<(typeof documentDragPoint)['value']>>(
+      'document-drag-position',
+      ({ payload }) => {
+        if (!documentDragPreview.value) return
+        const scale = window.devicePixelRatio
+        documentDragPoint.value = { x: payload.x / scale, y: payload.y / scale }
+      },
+      { target: { kind: 'Webview', label: 'main' } },
+    )
+      .then((unlisten) => {
+        stopDocumentDragPosition = unlisten
+      })
+      .catch(() => {})
+    void listen('incoming-documents', openPendingDocuments, {
+      target: { kind: 'Webview', label: 'main' },
+    })
+      .then((unlisten) => {
+        stopIncomingDocuments = unlisten
+      })
+      .catch(() => {})
+      .then(openPendingDocuments)
   }
   if (isTauri()) {
     void getCurrentWindow()
@@ -1848,6 +1894,9 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame)
   stopDocumentChanged?.()
+  stopIncomingDocuments?.()
+  stopDocumentDragPreview?.()
+  stopDocumentDragPosition?.()
   stopCloseRequested?.()
 })
 </script>
@@ -2418,6 +2467,34 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </section>
+      <div v-if="documentDragPreview" class="document-drop-overlay">
+        <div class="document-drop-card" role="status" aria-label="Markdown 拖放提示">
+          <div class="document-drop-icon" aria-hidden="true">
+            <UiIcon name="document" />
+            <span>MD</span>
+          </div>
+          <strong>松开即可打开</strong>
+          <span class="document-drop-name" :title="documentDragPreview.name">
+            {{ documentDragPreview.name }}
+          </span>
+          <span v-if="documentDragPreview.count > 1" class="document-drop-count">
+            共 {{ documentDragPreview.count }} 个 Markdown 文件
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="documentDragPreview && documentDragPoint"
+      class="document-drag-marker"
+      :style="{
+        left: `clamp(0px, ${documentDragPoint.x + 16}px, calc(100vw - 48px))`,
+        top: `clamp(0px, ${documentDragPoint.y + 16}px, calc(100vh - 50px))`,
+      }"
+      aria-hidden="true"
+    >
+      <UiIcon name="document" />
+      <span>MD</span>
     </div>
 
     <UiDialog v-model="historyAccessDialogOpen" title="重新选择历史文件">

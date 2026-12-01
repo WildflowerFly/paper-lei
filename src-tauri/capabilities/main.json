@@ -5,7 +5,7 @@
   "permissions": [
     "allow-inspect-authorized-entry",
     "allow-choose-and-open-documents",
-    "allow-open-launch-documents",
+    "allow-open-pending-documents",
     "allow-choose-and-open-folder",
     "allow-open-document-folder",
     "allow-list-folder",

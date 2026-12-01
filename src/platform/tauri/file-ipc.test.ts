@@ -58,11 +58,11 @@ describe('file IPC contract', () => {
     })
   })
 
-  it('reads only the native launch arguments without passing a path from the renderer', async () => {
+  it('only opens queued native documents without passing a path from the renderer', async () => {
     const result = { documents: [], errors: [] }
     const invoke = vi.fn().mockResolvedValue(result)
 
-    await expect(createFileIpc(invoke).openLaunchDocuments()).resolves.toEqual(result)
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_launch_documents')
+    await expect(createFileIpc(invoke).openPendingDocuments()).resolves.toEqual(result)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_pending_documents')
   })
 })

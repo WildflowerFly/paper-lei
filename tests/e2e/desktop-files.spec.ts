@@ -1,10 +1,16 @@
 import { expect, test } from '@playwright/test'
 import { openSampleDocuments } from './sample-documents'
 
+type DesktopFileControls = {
+  desktopCalls: { command: string; args?: Record<string, unknown> }[]
+  dropDocuments: (...names: string[]) => void
+  previewDocumentDrag: (preview: { name: string; count: number } | null) => void
+  moveDocumentDrag: (position: { x: number; y: number }) => void
+}
+
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
-    const desktop = window as unknown as {
-      desktopCalls: { command: string; args?: Record<string, unknown> }[]
+    const desktop = window as unknown as DesktopFileControls & {
       __TAURI_INTERNALS__: Record<string, unknown>
       cancelExport?: boolean
       failSave?: boolean
@@ -27,10 +33,24 @@ test.beforeEach(async ({ page }) => {
     const agenda = documentResult('agenda-token', '议程.MARKDOWN', '我的工作区\\项目', '# 议程')
     const journal = documentResult('journal-token', '日志.md', '日记', '# 日志')
     const saved = documentResult('saved-token', '新稿.md', '草稿', '# 日志')
+    const pendingDrops: (typeof meeting)[] = []
     let launchFixture = new URLSearchParams(location.search).get('native-launch-fixture')
     const markdownEntry = (name: string) => ({ name, isDirectory: false })
     const meetingPath = meeting.displayPath.slice(4)
-    const callbacks = new Map<number, (event: { id: number; event: string }) => unknown>()
+    const callbacks = new Map<
+      number,
+      (event: { id: number; event: string; payload?: unknown }) => unknown
+    >()
+    let notifyIncomingDocuments: (() => unknown) | undefined
+    desktop.previewDocumentDrag = () => {}
+    desktop.dropDocuments = (...names) => {
+      for (const name of names) {
+        const document = [meeting, journal, agenda].find((candidate) => candidate.name === name)
+        if (document) pendingDrops.push(document)
+      }
+      desktop.previewDocumentDrag(null)
+      notifyIncomingDocuments?.()
+    }
     desktop.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: 'main' } },
       transformCallback(callback: (event: { id: number; event: string }) => unknown) {
@@ -45,17 +65,37 @@ test.beforeEach(async ({ page }) => {
             desktop.requestNativeClose = () =>
               callbacks.get(Number(args.handler))?.({ id: 1, event: 'tauri://close-requested' })
           }
+          if (args?.event === 'incoming-documents') {
+            notifyIncomingDocuments = () =>
+              callbacks.get(Number(args.handler))?.({ id: 1, event: 'incoming-documents' })
+          }
+          if (args?.event === 'document-drag-preview') {
+            desktop.previewDocumentDrag = (payload) =>
+              callbacks.get(Number(args.handler))?.({
+                id: 1,
+                event: 'document-drag-preview',
+                payload,
+              })
+          }
+          if (args?.event === 'document-drag-position') {
+            desktop.moveDocumentDrag = (payload) =>
+              callbacks.get(Number(args.handler))?.({
+                id: 1,
+                event: 'document-drag-position',
+                payload,
+              })
+          }
           return 1
         }
         if (command === 'choose_and_open_documents') {
           sessionStorage.setItem('native-history-fixture', meetingPath)
           return [meeting, journal]
         }
-        if (command === 'open_launch_documents') {
+        if (command === 'open_pending_documents') {
           const launch = launchFixture
           launchFixture = null
           return {
-            documents: launch === 'document' ? [agenda] : [],
+            documents: [...(launch === 'document' ? [agenda] : []), ...pendingDrops.splice(0)],
             errors: launch === 'missing' ? [{ code: 'NOT_FOUND' }] : [],
           }
         }
@@ -134,8 +174,8 @@ test('opens a Markdown document passed at launch without showing the file picker
   const calls = await page.evaluate(
     () => (window as unknown as { desktopCalls: { command: string }[] }).desktopCalls,
   )
-  expect(calls.filter(({ command }) => command === 'open_launch_documents')).toEqual([
-    { command: 'open_launch_documents' },
+  expect(calls.filter(({ command }) => command === 'open_pending_documents')).toEqual([
+    { command: 'open_pending_documents' },
   ])
   expect(calls.some(({ command }) => command === 'choose_and_open_documents')).toBe(false)
 })
@@ -146,6 +186,75 @@ test('returns to the welcome page with feedback if a launch document is missing'
   await page.goto('/?native-launch-fixture=missing')
   await expect(page.getByRole('region', { name: '欢迎页' })).toBeVisible()
   await expect(page.getByRole('status', { name: '命令反馈' })).toContainText('文件已不存在或被移动')
+})
+
+test('opens dropped Markdown directly and reuses an existing document tab', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByRole('region', { name: '欢迎页' })).toBeVisible()
+  const tabs = page.getByRole('tablist', { name: '打开的文档' })
+  const preview = page.frameLocator('iframe.preview-frame')
+  const dropHint = page.getByRole('status', { name: 'Markdown 拖放提示' })
+  const marker = page.locator('.document-drag-marker')
+  const moveDrag = (x: number, y: number) =>
+    page.evaluate(
+      (point) =>
+        (window as unknown as DesktopFileControls).moveDocumentDrag({
+          x: point.x * devicePixelRatio,
+          y: point.y * devicePixelRatio,
+        }),
+      { x, y },
+    )
+  const showDropHint = (name: string, count: number) =>
+    page.evaluate(
+      (payload) => (window as unknown as DesktopFileControls).previewDocumentDrag(payload),
+      { name, count },
+    )
+
+  await moveDrag(100, 100)
+  await expect(marker).toHaveCount(0)
+  await showDropHint('议程.MARKDOWN', 1)
+  await expect(dropHint).toBeVisible()
+  await expect(dropHint.locator('svg')).toBeVisible()
+  await expect(dropHint).toContainText('议程.MARKDOWN')
+  await expect(dropHint.getByText(/个 Markdown 文件/)).toHaveCount(0)
+  await moveDrag(100, 100)
+  await expect(marker).toHaveCSS('left', '116px')
+  await expect(marker).toHaveCSS('pointer-events', 'none')
+  await moveDrag(200, 180)
+  await expect(marker).toHaveCSS('left', '216px')
+  await expect(marker).toHaveCSS('top', '196px')
+  await page.evaluate(() => (window as unknown as DesktopFileControls).previewDocumentDrag(null))
+  await expect(dropHint).toHaveCount(0)
+  await expect(marker).toHaveCount(0)
+
+  await showDropHint('议程.MARKDOWN', 2)
+  await expect(dropHint).toContainText('共 2 个 Markdown 文件')
+  await moveDrag(200, 180)
+  await expect(marker).toBeVisible()
+  await page.evaluate(() =>
+    (window as unknown as DesktopFileControls).dropDocuments('议程.MARKDOWN', '会议.md'),
+  )
+  await expect(dropHint).toHaveCount(0)
+  await expect(marker).toHaveCount(0)
+  await expect(tabs.getByRole('tab')).toHaveCount(2)
+  await expect(preview.getByRole('heading', { name: '会议记录' })).toBeVisible()
+
+  await page.evaluate(() =>
+    (window as unknown as DesktopFileControls).dropDocuments('议程.MARKDOWN'),
+  )
+  await expect(tabs.getByRole('tab', { name: '议程.MARKDOWN' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
+  await expect(tabs.getByRole('tab')).toHaveCount(2)
+  await expect(preview.getByRole('heading', { name: '议程' })).toBeVisible()
+  const calls = await page.evaluate(() => (window as unknown as DesktopFileControls).desktopCalls)
+  expect(calls.filter(({ command }) => command === 'open_pending_documents')).toEqual([
+    { command: 'open_pending_documents' },
+    { command: 'open_pending_documents' },
+    { command: 'open_pending_documents' },
+  ])
+  expect(calls.some(({ command }) => command === 'choose_and_open_documents')).toBe(false)
 })
 
 test('keeps edits off disk until manual save and discards changes only on confirmation', async ({

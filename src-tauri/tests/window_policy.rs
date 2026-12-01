@@ -13,7 +13,7 @@ fn startup_only_grants_the_main_window_its_declared_capability() {
         json!([
             "allow-inspect-authorized-entry",
             "allow-choose-and-open-documents",
-            "allow-open-launch-documents",
+            "allow-open-pending-documents",
             "allow-choose-and-open-folder",
             "allow-open-document-folder",
             "allow-list-folder",
@@ -39,7 +39,7 @@ fn startup_only_grants_the_main_window_its_declared_capability() {
     let manifest = include_str!("../build.rs");
     assert!(manifest.contains("inspect_authorized_entry"));
     assert!(manifest.contains("choose_and_open_documents"));
-    assert!(manifest.contains("open_launch_documents"));
+    assert!(manifest.contains("open_pending_documents"));
     assert!(manifest.contains("choose_and_open_folder"));
     assert!(manifest.contains("open_document_folder"));
     assert!(manifest.contains("list_folder"));

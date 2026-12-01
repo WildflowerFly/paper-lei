@@ -1,5 +1,5 @@
 use crate::file_watch::FileWatchRegistry;
-use crate::launch_documents::{LaunchDocuments, LaunchResult};
+use crate::incoming_documents::{IncomingDocuments, IncomingDocumentsResult};
 use markdown_studio::documents::authorization::{
     AuthorizationRegistry, AuthorizationToken, DiskVersion, EntryInspection, ErrorCode,
     FolderEntry, IpcError, OpenDocument, OpenFolder, SaveResult, TextMetadata,
@@ -63,15 +63,15 @@ pub async fn choose_and_open_documents(
 }
 
 #[tauri::command]
-pub async fn open_launch_documents(
+pub async fn open_pending_documents(
     window: WebviewWindow,
     registry: State<'_, std::sync::Mutex<AuthorizationRegistry>>,
-    launch: State<'_, LaunchDocuments>,
-) -> Result<LaunchResult, IpcError> {
+    incoming: State<'_, IncomingDocuments>,
+) -> Result<IncomingDocumentsResult, IpcError> {
     if window.label() != "main" {
         return Err(window_error());
     }
-    launch.open_pending(&registry)
+    incoming.open_pending(&registry)
 }
 
 #[tauri::command]

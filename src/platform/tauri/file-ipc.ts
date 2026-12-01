@@ -68,7 +68,7 @@ export interface OpenDocument {
   diskVersion: DiskVersion
 }
 
-export interface LaunchResult {
+export interface IncomingDocumentsResult {
   documents: OpenDocument[]
   errors: IpcError[]
 }
@@ -112,8 +112,8 @@ export function createFileIpc(invoke: TauriInvoke) {
     chooseAndOpenDocuments(): Promise<OpenDocument[]> {
       return invoke<OpenDocument[]>('choose_and_open_documents')
     },
-    openLaunchDocuments(): Promise<LaunchResult> {
-      return invoke<LaunchResult>('open_launch_documents')
+    openPendingDocuments(): Promise<IncomingDocumentsResult> {
+      return invoke<IncomingDocumentsResult>('open_pending_documents')
     },
     chooseAndOpenFolder(): Promise<OpenFolder | null> {
       return invoke<OpenFolder | null>('choose_and_open_folder')

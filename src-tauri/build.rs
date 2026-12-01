@@ -3,7 +3,7 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "inspect_authorized_entry",
             "choose_and_open_documents",
-            "open_launch_documents",
+            "open_pending_documents",
             "choose_and_open_folder",
             "open_document_folder",
             "list_folder",

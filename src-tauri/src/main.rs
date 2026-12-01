@@ -2,10 +2,10 @@
 
 mod export;
 mod file_watch;
+mod incoming_documents;
 mod ipc;
-mod launch_documents;
-
-use tauri::Manager;
+use incoming_documents::{IncomingDocuments, open_dropped_documents, show_drag_preview};
+use tauri::{DragDropEvent, Emitter, EventTarget, Manager, WindowEvent};
 
 fn main() {
     let builder = tauri::Builder::default();
@@ -14,11 +14,34 @@ fn main() {
         .manage(export::pdf::Documents::default())
         .register_uri_scheme_protocol("paperexport", export::pdf::serve);
     builder
-        .manage(launch_documents::LaunchDocuments::new(std::env::args_os().skip(1)))
+        .manage(IncomingDocuments::new(std::env::args_os().skip(1)))
         .manage(std::sync::Mutex::new(
             file_watch::FileWatchRegistry::default(),
         ))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            let app = window.app_handle();
+            let position = match event {
+                WindowEvent::DragDrop(DragDropEvent::Enter { paths, position }) => {
+                    show_drag_preview(app, paths);
+                    position
+                }
+                WindowEvent::DragDrop(DragDropEvent::Over { position }) => position,
+                WindowEvent::DragDrop(DragDropEvent::Leave) => {
+                    show_drag_preview(app, &[]);
+                    return;
+                }
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    open_dropped_documents(app, paths);
+                    return;
+                }
+                _ => return,
+            };
+            let _ = app.emit_to(EventTarget::webview("main"), "document-drag-position", position);
+        })
         .setup(|app| {
             use markdown_studio::documents::authorization::AuthorizationRegistry;
             let registry = app.path().app_local_data_dir().map_or_else(
@@ -56,7 +79,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             ipc::inspect_authorized_entry,
             ipc::choose_and_open_documents,
-            ipc::open_launch_documents,
+            ipc::open_pending_documents,
             ipc::choose_and_open_folder,
             ipc::open_document_folder,
             ipc::list_folder,
