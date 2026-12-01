@@ -45,11 +45,6 @@ import {
   type OpenFolder,
   type TauriInvoke,
 } from './platform/tauri/file-ipc'
-import {
-  createConflictSession,
-  diskVersionChanged,
-  type ConflictSession,
-} from './features/documents/document-conflict'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -128,7 +123,8 @@ const cursorPosition = ref({ line: 1, column: 1 })
 const saveStates = ref<Record<string, SaveStatus>>({})
 const saveErrors = ref<Record<string, string>>({})
 const savingAs = new Set<string>()
-const conflicts = ref<Record<string, ConflictSession | undefined>>({})
+const pendingDocumentRefreshes = new Set<DocumentTab>()
+const refreshingDocuments = new Set<DocumentTab>()
 const saveCoordinator = new SaveCoordinator((documentId, status, error) => {
   saveStates.value = { ...saveStates.value, [documentId]: status }
   if (error) {
@@ -324,13 +320,13 @@ const documentPathParts = computed(
   () => displayedDocumentPath.value?.split(/[\\/]+/).filter(Boolean) ?? [],
 )
 let nextUntitled = 1
+let nextAuthorizedDocument = 1
 const saveStatus = computed(() => {
   const tab = activeDocument.value
   if (!tab) return ''
   const status = saveStates.value[tab.id]
   if (status === 'saving') return '正在保存…'
   if (status === 'error') return '保存失败'
-  if (status === 'conflict') return '文件冲突'
   if (tab.readOnly) return '只读'
   return tab.modified || (tab.id.startsWith('untitled-') && !tab.token) ? '未保存' : '已保存'
 })
@@ -559,127 +555,22 @@ function scheduleStats(id: string) {
 }
 
 function watchAuthorizedDocument(token: OpenDocument['token']) {
-  void fileIpc?.watchDocument(token).catch(() => {
-    lastCommand.value = '文件变更监听不可用；切回应用时仍会复核磁盘版本'
-  })
+  void fileIpc
+    ?.watchDocument(token)
+    .then(() => handleDocumentChanged(token))
+    .catch(() => {
+      lastCommand.value = '文件变更监听不可用；切回应用时仍会复核磁盘版本'
+    })
 }
 
 function describeSaveError(error: unknown) {
   const payload = error as { code?: string; message?: string }
-  if (payload?.code === 'CONFLICT_DURING_COMMIT') {
-    const operationId = (error as { operationId?: string })?.operationId
-    return `提交期间发现磁盘竞态，恢复副本已保留${operationId ? `（${operationId}）` : ''}`
-  }
-  if (payload?.code === 'CONFLICT') return '磁盘文件已变化；请另存为或处理冲突后再保存'
+  if (payload?.code === 'NOT_FOUND') return '原文件已删除或移动；可另存为保留当前编辑'
+  if (payload?.code === 'ALREADY_EXISTS') return '该文件名已存在，请另选文件名'
   if (payload?.code === 'READ_ONLY') return '文件为只读状态，当前编辑仍保留在内存中'
   if (payload?.code === 'DISK_FULL') return '磁盘空间不足，当前编辑仍保留在内存中'
   if (payload?.code === 'FILE_BUSY') return '文件正被其他程序占用，可重试或另存为'
   return payload?.message ?? '保存失败，当前编辑仍保留在内存中'
-}
-
-async function beginConflict(
-  id: string,
-  reason: 'modified' | 'missing' | 'replaced' | 'unavailable' = 'modified',
-  message?: string,
-) {
-  const tab = tabs.value.find((item) => item.id === id)
-  if (!tab?.token) return
-  saveCoordinator.pause(id)
-  const base = editorRegistry.getSavedText(id)
-  let disk: OpenDocument | null = null
-  if (fileIpc) {
-    try {
-      disk = await fileIpc.readLatestDocument(tab.token)
-      reason =
-        disk.identity.volume === tab.identity?.volume && disk.identity.index === tab.identity?.index
-          ? reason
-          : 'replaced'
-    } catch (error) {
-      reason = (error as { code?: string })?.code === 'NOT_FOUND' ? 'missing' : 'unavailable'
-    }
-  }
-  if (!tabs.value.includes(tab)) return
-  conflicts.value = {
-    ...conflicts.value,
-    [id]: createConflictSession(id, base, editorRegistry.getText(id), disk, reason),
-  }
-  showSourcePane()
-  saveStates.value = { ...saveStates.value, [id]: 'conflict' }
-  saveErrors.value = { ...saveErrors.value, [id]: message ?? describeConflict(reason) }
-}
-
-function describeConflict(reason: ConflictSession['reason']) {
-  if (reason === 'missing') return '原文件已删除或移动；请另存为保留当前编辑'
-  if (reason === 'unavailable') return '无法读取原文件；请另存为保留当前编辑'
-  if (reason === 'replaced') return '原文件已被替换；请查看差异或明确覆盖'
-  return '文件已在外部更新；请查看差异或明确处理'
-}
-
-async function reloadConflict(id: string) {
-  const conflict = conflicts.value[id]
-  const tab = tabs.value.find((item) => item.id === id)
-  if (!conflict?.disk || !tab) return
-  if (conflict.local !== editorRegistry.getSavedText(id)) {
-    const confirmed = window.confirm('重新加载会丢弃当前本地编辑。是否继续？')
-    if (!confirmed) return
-  }
-  const revision = editorRegistry.get(id)?.revision
-  try {
-    const adopted = fileIpc
-      ? await fileIpc.adoptDocumentVersion(tab.token!, conflict.disk.diskVersion)
-      : conflict.disk
-    if (revision !== editorRegistry.get(id)?.revision) {
-      await beginConflict(id)
-      return
-    }
-    editorRegistry.reload(id, adopted.text)
-    tab.metadata = adopted.metadata
-    tab.diskVersion = adopted.diskVersion
-    tab.identity = adopted.identity
-    tab.readOnly = adopted.readOnly
-    conflicts.value = { ...conflicts.value, [id]: undefined }
-    delete saveErrors.value[id]
-    saveCoordinator.resume(id)
-    saveStates.value = { ...saveStates.value, [id]: 'saved' }
-    lastCommand.value = '已重新加载磁盘版本'
-  } catch {
-    await beginConflict(id)
-  }
-}
-
-function keepConflictEdits(id: string) {
-  if (!conflicts.value[id]) return
-  saveStates.value = { ...saveStates.value, [id]: 'conflict' }
-  saveErrors.value = {
-    ...saveErrors.value,
-    [id]: '已保留当前编辑；如需保存，请另存为或明确覆盖',
-  }
-}
-
-async function overwriteConflict(id: string) {
-  const conflict = conflicts.value[id]
-  const tab = tabs.value.find((item) => item.id === id)
-  if (!conflict?.disk || !tab?.token || !fileIpc) return
-  try {
-    const revision = editorRegistry.get(id)?.revision
-    const adopted = await fileIpc.adoptDocumentVersion(tab.token, conflict.disk.diskVersion)
-    tab.identity = adopted.identity
-    tab.diskVersion = adopted.diskVersion
-    tab.metadata = adopted.metadata
-    tab.readOnly = adopted.readOnly
-    conflicts.value = { ...conflicts.value, [id]: undefined }
-    delete saveErrors.value[id]
-    saveCoordinator.resume(id)
-    if (revision !== editorRegistry.get(id)?.revision) {
-      await beginConflict(id)
-      return
-    }
-    await saveDocument(id)
-    if (!editorRegistry.isDirty(id)) lastCommand.value = '已确认覆盖最新磁盘版本'
-  } catch (error) {
-    await beginConflict(id, 'modified', describeSaveError(error))
-    saveErrors.value = { ...saveErrors.value, [id]: describeSaveError(error) }
-  }
 }
 
 async function saveDocument(id: string) {
@@ -687,43 +578,23 @@ async function saveDocument(id: string) {
   if (!tab || savingAs.has(id)) return
   const session = editorRegistry.get(id)
   if (!session) return
-  if (conflicts.value[id] || saveStates.value[id] === 'conflict') {
-    lastCommand.value = '文档存在冲突，请先重新加载、另存为或确认覆盖'
-    return
-  }
-  if (!tab.token || !tab.metadata || !tab.diskVersion) {
+  const { token, metadata } = tab
+  if (!token || !metadata) {
     await saveDocumentAs(id)
     return
   }
-  if (!editorRegistry.isDirty(id)) return
   if (tab.readOnly) {
     lastCommand.value = '文件为只读状态，请使用另存为'
     return
   }
-  const request = buildSaveRequest(id)
-  if (!request) return
-  await saveCoordinator.saveNow(request)
-}
-
-function buildSaveRequest(id: string) {
-  const tab = tabs.value.find((item) => item.id === id)
-  const session = editorRegistry.get(id)
-  if (!tab?.token || !tab.metadata || !tab.diskVersion || !session) return undefined
   const revision = session.revision
   const text = editorRegistry.getText(id)
-  return {
+  await saveCoordinator.saveNow({
     documentId: id,
     revision,
     save: async () => {
-      if (!fileIpc || !tab.token || !tab.metadata || !tab.diskVersion)
-        throw new Error('桌面文件保存服务不可用')
-      const result = await fileIpc.saveDocument(
-        tab.token,
-        text,
-        tab.metadata,
-        revision,
-        tab.diskVersion,
-      )
+      if (!fileIpc) throw new Error('桌面文件保存服务不可用')
+      const result = await fileIpc.saveDocument(token, text, metadata, revision)
       tab.diskVersion = result.diskVersion
       tab.identity = result.identity
     },
@@ -732,17 +603,8 @@ function buildSaveRequest(id: string) {
       tab.modified = editorRegistry.isDirty(id)
       delete saveErrors.value[id]
     },
-    onError: (error: unknown) => {
-      saveErrors.value = { ...saveErrors.value, [id]: describeSaveError(error) }
-      const code = (error as { code?: string })?.code
-      if (code === 'CONFLICT' || code === 'CONFLICT_DURING_COMMIT' || code === 'NOT_FOUND')
-        void beginConflict(
-          id,
-          code === 'NOT_FOUND' ? 'missing' : 'modified',
-          describeSaveError(error),
-        )
-    },
-  }
+  })
+  void refreshDocument(tab)
 }
 
 async function saveDocumentAs(id: string) {
@@ -776,12 +638,11 @@ async function saveDocumentAs(id: string) {
     tab.identity = saved.identity
     tab.metadata = saved.metadata
     tab.diskVersion = saved.diskVersion
+    if (tab.readOnly !== saved.readOnly) editorRegistry.setReadOnly(id, saved.readOnly)
     tab.readOnly = saved.readOnly
     editorRegistry.markSaved(id, text)
     tab.modified = editorRegistry.isDirty(id)
-    conflicts.value = { ...conflicts.value, [id]: undefined }
     delete saveErrors.value[id]
-    saveCoordinator.resume(id)
     saveStates.value = { ...saveStates.value, [id]: 'saved' }
     watchAuthorizedDocument(saved.token)
   } catch (error) {
@@ -789,6 +650,7 @@ async function saveDocumentAs(id: string) {
     saveStates.value = { ...saveStates.value, [id]: 'error' }
   } finally {
     savingAs.delete(id)
+    void refreshDocument(tab)
   }
 }
 
@@ -1291,9 +1153,9 @@ function removeTab(tabId: string) {
   const [closing] = tabs.value.splice(position, 1)
   pagePreviews.value.delete(tabId)
   if (closing?.token) void fileIpc?.unwatchDocument(closing.token).catch(() => {})
-  delete conflicts.value[tabId]
+  if (closing) pendingDocumentRefreshes.delete(closing)
   delete saveErrors.value[tabId]
-  saveCoordinator.resume(tabId)
+  saveCoordinator.release(tabId)
   delete saveStates.value[tabId]
   if (activeTab.value === tabId) {
     activeTab.value = tabs.value[position]?.id ?? tabs.value[position - 1]?.id ?? null
@@ -1314,8 +1176,7 @@ async function confirmClose(save: boolean) {
     if (save) {
       for (const id of request.ids) {
         if (!editorRegistry.isDirty(id)) continue
-        if (conflicts.value[id] || tabs.value.find((tab) => tab.id === id)?.readOnly)
-          await saveDocumentAs(id)
+        if (tabs.value.find((tab) => tab.id === id)?.readOnly) await saveDocumentAs(id)
         else await saveDocument(id)
         if (editorRegistry.isDirty(id)) {
           closeError.value = saveErrors.value[id] ?? '文档尚未保存，窗口保持打开'
@@ -1476,45 +1337,21 @@ async function exportCurrentDocument(id: string) {
 }
 
 function openAuthorizedDocument(document: OpenDocument) {
-  const id = `file-${document.identity.volume}-${document.identity.index}`
   const displayPath = fileDisplayPath(document.displayPath)
   knownFileTokens.set(displayPath.toLowerCase(), document.token)
   rememberRecentFile(displayPath)
   const existing = tabs.value.find(
     (tab) =>
-      tab.id === id ||
       (tab.identity?.volume === document.identity.volume &&
         tab.identity.index === document.identity.index) ||
       samePath(displayPath, tab.displayPath),
   )
   if (existing) {
-    const hadConflict = editorRegistry.isDirty(existing.id)
-    const changedOnDisk =
-      existing.diskVersion && diskVersionChanged(existing.diskVersion, document.diskVersion)
-    const identityReplaced =
-      existing.identity?.volume !== document.identity.volume ||
-      existing.identity.index !== document.identity.index
-    if (existing.token && existing.token !== document.token)
-      void fileIpc?.unwatchDocument(existing.token)
-    existing.token = document.token
-    existing.label = document.name
-    existing.displayPath = displayPath
-    if (hadConflict) {
-      if (changedOnDisk) void beginConflict(existing.id, identityReplaced ? 'replaced' : 'modified')
-    } else {
-      editorRegistry.reload(existing.id, document.text)
-      existing.metadata = document.metadata
-      existing.readOnly = document.readOnly
-      existing.diskVersion = document.diskVersion
-      existing.identity = document.identity
-      existing.modified = false
-      saveCoordinator.resume(existing.id)
-      saveStates.value = { ...saveStates.value, [existing.id]: 'saved' }
-    }
-    watchAuthorizedDocument(document.token)
+    if (existing.token) handleDocumentChanged(existing.token)
     activeTab.value = existing.id
     return
   }
+  const id = `file-${nextAuthorizedDocument++}`
   tabs.value.push({
     id,
     label: document.name,
@@ -1699,90 +1536,54 @@ let stopDocumentDragPosition: UnlistenFn | undefined
 let stopCloseRequested: UnlistenFn | undefined
 function handleDocumentChanged(token: string) {
   const tab = tabs.value.find((item) => item.token === token)
-  if (!tab?.token) return
-  if (saveStates.value[tab.id] === 'saving') {
-    window.setTimeout(() => handleDocumentChanged(token), 250)
-    return
-  }
-  void fileIpc!
-    .readLatestDocument(tab.token)
-    .then(async (document) => {
-      if (!tab.diskVersion || !diskVersionChanged(tab.diskVersion, document.diskVersion)) return
-      const revision = editorRegistry.get(tab.id)?.revision
-      if (
-        !editorRegistry.isDirty(tab.id) &&
-        !['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
-      ) {
-        const adopted = await fileIpc!.adoptDocumentVersion(tab.token!, document.diskVersion)
-        if (
-          revision !== editorRegistry.get(tab.id)?.revision ||
-          editorRegistry.isDirty(tab.id) ||
-          ['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
-        ) {
-          await beginConflict(tab.id)
-          return
-        }
-        editorRegistry.reload(tab.id, adopted.text)
-        tab.metadata = adopted.metadata
-        tab.diskVersion = adopted.diskVersion
-        tab.identity = adopted.identity
-        tab.readOnly = adopted.readOnly
-        lastCommand.value = '文件已在外部更新，已安全重新加载'
-      } else {
-        await beginConflict(tab.id)
-      }
-    })
-    .catch(
-      (error) =>
-        void beginConflict(
-          tab.id,
-          (error as { code?: string })?.code === 'NOT_FOUND' ? 'missing' : 'unavailable',
-        ),
-    )
+  if (!tab) return
+  pendingDocumentRefreshes.add(tab)
+  void refreshDocument(tab)
 }
 
-async function verifyOpenDocuments() {
-  if (!fileIpc) return
-  await Promise.all(
-    tabs.value
-      .filter((tab) => tab.token)
-      .map(async (tab) => {
-        if (!tab.token || !tab.diskVersion) return
-        if (saveStates.value[tab.id] === 'saving') return
-        try {
-          const disk = await fileIpc.readLatestDocument(tab.token)
-          if (!diskVersionChanged(tab.diskVersion, disk.diskVersion)) return
-          const revision = editorRegistry.get(tab.id)?.revision
-          if (
-            !editorRegistry.isDirty(tab.id) &&
-            !['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
-          ) {
-            const adopted = await fileIpc.adoptDocumentVersion(tab.token, disk.diskVersion)
-            if (
-              revision !== editorRegistry.get(tab.id)?.revision ||
-              editorRegistry.isDirty(tab.id) ||
-              ['saving', 'conflict'].includes(saveStates.value[tab.id] ?? 'idle')
-            ) {
-              await beginConflict(tab.id)
-              return
-            }
-            editorRegistry.reload(tab.id, adopted.text)
-            tab.metadata = adopted.metadata
-            tab.diskVersion = adopted.diskVersion
-            tab.identity = adopted.identity
-            tab.readOnly = adopted.readOnly
-            lastCommand.value = '文件已在外部更新，已安全重新加载'
-          } else {
-            await beginConflict(tab.id)
-          }
-        } catch (error) {
-          await beginConflict(
-            tab.id,
-            (error as { code?: string })?.code === 'NOT_FOUND' ? 'missing' : 'unavailable',
-          )
-        }
-      }),
-  )
+async function refreshDocument(tab: DocumentTab) {
+  if (!fileIpc || refreshingDocuments.has(tab)) return
+  refreshingDocuments.add(tab)
+  try {
+    while (saveStates.value[tab.id] !== 'saving' && pendingDocumentRefreshes.delete(tab)) {
+      const { token, diskVersion } = tab
+      if (!token) break
+      const disk = await fileIpc.readLatestDocument(token).catch(() => undefined)
+      if (!tabs.value.includes(tab) || !refreshingDocuments.has(tab)) return
+      if (
+        tab.token !== token ||
+        tab.diskVersion !== diskVersion ||
+        saveStates.value[tab.id] === 'saving'
+      ) {
+        pendingDocumentRefreshes.add(tab)
+        continue
+      }
+      if (!disk || pendingDocumentRefreshes.has(tab) || saveStates.value[tab.id] === 'error')
+        continue
+      tab.identity = disk.identity
+      tab.diskVersion = disk.diskVersion
+      tab.metadata = disk.metadata
+      if (tab.readOnly !== disk.readOnly) {
+        tab.readOnly = disk.readOnly
+        editorRegistry.setReadOnly(tab.id, disk.readOnly)
+      }
+      if (diskVersion?.hash === disk.diskVersion.hash) continue
+      editorRegistry.reload(tab.id, disk.text)
+      delete saveErrors.value[tab.id]
+      saveStates.value[tab.id] = 'saved'
+      lastCommand.value = '已自动加载磁盘上的最新内容'
+    }
+  } finally {
+    refreshingDocuments.delete(tab)
+  }
+}
+
+function verifyOpenDocuments() {
+  for (const tab of tabs.value) {
+    if (!tab.token) continue
+    pendingDocumentRefreshes.add(tab)
+    void refreshDocument(tab)
+  }
 }
 onMounted(() => {
   updateViewport()
@@ -1887,6 +1688,8 @@ onBeforeUnmount(() => {
   renderScheduler.dispose()
   statsScheduler.dispose()
   saveCoordinator.dispose()
+  pendingDocumentRefreshes.clear()
+  refreshingDocuments.clear()
   previewScroll.dispose()
   mermaidPreview.dispose()
   editorRegistry.destroy()
@@ -2341,65 +2144,13 @@ onBeforeUnmount(() => {
           :style="{ viewTransitionName: stackPageName(activeTab, 'source') }"
           @focusin="focusedSource = activeTab"
         >
-          <section
-            v-if="activeDocument && conflicts[activeDocument.id]"
-            class="conflict-panel"
-            aria-label="文件冲突对比"
-            aria-live="polite"
-          >
-            <header class="conflict-heading">
-              <strong>{{ describeConflict(conflicts[activeDocument.id]!.reason) }}</strong>
-              <span>本地编辑不会自动覆盖磁盘版本。</span>
-            </header>
-            <div class="conflict-columns">
-              <section>
-                <h3>基线</h3>
-                <pre>{{ conflicts[activeDocument.id]!.base }}</pre>
-              </section>
-              <section>
-                <h3>当前编辑</h3>
-                <pre>{{ conflicts[activeDocument.id]!.local }}</pre>
-              </section>
-              <section>
-                <h3>磁盘版本</h3>
-                <pre>{{ conflicts[activeDocument.id]!.disk?.text ?? '文件不可用' }}</pre>
-              </section>
-            </div>
-            <div class="conflict-actions">
-              <button
-                v-if="conflicts[activeDocument.id]!.disk"
-                type="button"
-                @click="reloadConflict(activeDocument.id)"
-              >
-                重新加载磁盘版本
-              </button>
-              <button type="button" @click="keepConflictEdits(activeDocument.id)">
-                保留当前编辑
-              </button>
-              <button type="button" @click="saveDocumentAs(activeDocument.id)">另存为</button>
-              <button
-                v-if="conflicts[activeDocument.id]!.disk"
-                type="button"
-                class="conflict-overwrite"
-                @click="overwriteConflict(activeDocument.id)"
-              >
-                确认覆盖磁盘版本
-              </button>
-            </div>
-          </section>
           <div
             v-if="activeDocument && saveErrors[activeDocument.id]"
             class="save-error"
             role="alert"
           >
             <span>{{ saveErrors[activeDocument.id] }}</span>
-            <button
-              v-if="saveStates[activeDocument.id] !== 'conflict'"
-              type="button"
-              @click="saveDocument(activeDocument.id)"
-            >
-              重试
-            </button>
+            <button type="button" @click="saveDocument(activeDocument.id)">重试</button>
             <button type="button" @click="saveDocumentAs(activeDocument.id)">另存为</button>
           </div>
           <MarkdownEditor
@@ -2431,12 +2182,8 @@ onBeforeUnmount(() => {
             @load="bindSecondPreview"
           />
           <template v-else>
-            <div
-              v-if="conflicts[secondDocument.id] || saveErrors[secondDocument.id]"
-              class="save-error"
-              role="alert"
-            >
-              <span>{{ saveErrors[secondDocument.id] ?? '文件存在冲突' }}</span>
+            <div v-if="saveErrors[secondDocument.id]" class="save-error" role="alert">
+              <span>{{ saveErrors[secondDocument.id] }}</span>
               <button type="button" @click="activeTab = secondDocument.id">查看详情</button>
             </div>
             <MarkdownEditor

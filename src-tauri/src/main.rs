@@ -87,7 +87,6 @@ fn main() {
             ipc::open_document,
             ipc::reopen_remembered_document,
             ipc::read_latest_document,
-            ipc::adopt_document_version,
             ipc::watch_document,
             ipc::unwatch_document,
             ipc::save_document,

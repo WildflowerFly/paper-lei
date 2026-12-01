@@ -73,7 +73,7 @@ impl Drop for FileWatchRegistry {
     }
 }
 
-fn fingerprint(path: &Path) -> Option<(String, String, u64, u128)> {
+fn fingerprint(path: &Path) -> Option<(String, String, u64, u128, bool)> {
     use std::io::Read;
 
     let metadata = fs::metadata(path).ok()?;
@@ -92,6 +92,7 @@ fn fingerprint(path: &Path) -> Option<(String, String, u64, u128)> {
         blake3::hash(&bytes).to_hex().to_string(),
         metadata.len(),
         modified,
+        metadata.permissions().readonly(),
     ))
 }
 

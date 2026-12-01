@@ -1,4 +1,11 @@
-import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands'
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  isolateHistory,
+  redo,
+  undo,
+} from '@codemirror/commands'
 import { bracketMatching, foldGutter, indentUnit, indentOnInput } from '@codemirror/language'
 import {
   Compartment,
@@ -80,6 +87,9 @@ const baseExtensions: Extension = [
   EditorState.tabSize.of(2),
   indentUnit.of('  '),
   EditorState.allowMultipleSelections.of(true),
+  EditorState.changeFilter.of(
+    (transaction) => !transaction.startState.readOnly || !transaction.docChanged,
+  ),
   sourceHighlight,
   documentSearch,
 ]
@@ -88,6 +98,7 @@ export class EditorRegistry {
   private readonly sessions = new Map<string, EditorSession>()
   private readonly styleNonce = readApplicationStyleNonce()
   private readonly lineWrapping = new Compartment()
+  private readonly readOnly = new Compartment()
   private readonly noLineWrapping = []
   private activeId: string | null = null
   private view: EditorView | null = null
@@ -161,10 +172,6 @@ export class EditorRegistry {
     return this.sessions.get(id)?.state.doc.toString() ?? ''
   }
 
-  getSavedText(id: string) {
-    return this.sessions.get(id)?.savedText ?? ''
-  }
-
   isDirty(id: string) {
     const session = this.sessions.get(id)
     return session ? session.state.doc.toString() !== session.savedText : false
@@ -177,26 +184,35 @@ export class EditorRegistry {
 
   reload(id: string, text: string) {
     const session = this.require(id)
+    session.savedText = text
+    if (session.state.doc.toString() === text) {
+      for (const listener of this.listeners)
+        listener({ id, revision: session.revision, dirty: false })
+      return
+    }
     const selection = session.state.selection.main
     const scrollTop = this.viewFor(id)?.scrollDOM.scrollTop ?? session.scrollTop
-    session.savedText = text
     this.applyTransaction(
       id,
       session.state.update({
         changes: { from: 0, to: session.state.doc.length, insert: text },
+        filter: false,
+        annotations: isolateHistory.of('full'),
         selection: {
           anchor: Math.min(selection.anchor, text.length),
           head: Math.min(selection.head, text.length),
         },
       }),
     )
-    for (const listener of this.listeners)
-      listener({ id, revision: session.revision, dirty: false })
     requestAnimationFrame(() => {
       const view = this.viewFor(id)
       if (view) view.scrollDOM.scrollTop = scrollTop
       else session.scrollTop = scrollTop
     })
+  }
+
+  setReadOnly(id: string, readOnly: boolean) {
+    this.dispatch(id, { effects: this.readOnly.reconfigure(EditorState.readOnly.of(readOnly)) })
   }
 
   dispatch(id: string, spec: TransactionSpec) {
@@ -374,8 +390,7 @@ export class EditorRegistry {
         baseExtensions,
         EditorView.cspNonce.of(this.styleNonce),
         this.lineWrapping.of(EditorView.lineWrapping),
-        EditorState.readOnly.of(readOnly),
-        EditorState.changeFilter.of((transaction) => !readOnly || !transaction.docChanged),
+        this.readOnly.of(EditorState.readOnly.of(readOnly)),
         EditorView.contentAttributes.of({
           'aria-label': '源码编辑器',
           'aria-multiline': 'true',

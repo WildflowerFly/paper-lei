@@ -36,14 +36,12 @@ describe('file IPC contract', () => {
     await ipc.unwatchDocument(token)
     expect(invoke).toHaveBeenCalledWith('unwatch_document', { token })
     const metadata: TextMetadata = { bom: false, lineEndings: ['lf'], trailingNewline: true }
-    const diskVersion = { fileId: '1:2', hash: 'hash', length: 1, modified: 1 }
-    await ipc.saveDocument(token, 'x', metadata, 3, diskVersion)
+    await ipc.saveDocument(token, 'x', metadata, 3)
     expect(invoke).toHaveBeenCalledWith('save_document', {
       token,
       text: 'x',
       metadata,
       revision: 3,
-      expectedDiskVersion: diskVersion,
     })
     await ipc.saveDocumentAs('x', metadata, 3)
     expect(invoke).toHaveBeenCalledWith('save_document_as', {
@@ -51,11 +49,8 @@ describe('file IPC contract', () => {
       metadata,
       revision: 3,
     })
-    await ipc.adoptDocumentVersion(token, diskVersion)
-    expect(invoke).toHaveBeenCalledWith('adopt_document_version', {
-      token,
-      expectedDiskVersion: diskVersion,
-    })
+    await ipc.readLatestDocument(token)
+    expect(invoke).toHaveBeenCalledWith('read_latest_document', { token })
   })
 
   it('only opens queued native documents without passing a path from the renderer', async () => {

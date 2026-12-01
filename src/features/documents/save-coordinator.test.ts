@@ -45,17 +45,21 @@ describe('SaveCoordinator', () => {
     expect(coordinator.status('doc')).toBe('saved')
   })
 
-  it('drops queued writes when a conflict pauses the document', async () => {
+  it('processes a newer manual request even if the in-flight write fails', async () => {
     const coordinator = new SaveCoordinator(() => undefined)
     const firstWrite = pendingWrite()
-    const first = coordinator.saveNow(request(1, () => firstWrite.promise))
+    const first = coordinator.saveNow(
+      request(1, async () => {
+        await firstWrite.promise
+        throw new Error('file busy')
+      }),
+    )
     const pending = request(2)
     const second = coordinator.saveNow(pending)
 
-    coordinator.pause('doc')
     firstWrite.resolve()
     await Promise.all([first, second])
-    expect(pending.save).not.toHaveBeenCalled()
-    expect(coordinator.status('doc')).toBe('conflict')
+    expect(pending.save).toHaveBeenCalledOnce()
+    expect(coordinator.status('doc')).toBe('saved')
   })
 })

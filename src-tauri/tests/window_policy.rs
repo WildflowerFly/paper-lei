@@ -21,7 +21,6 @@ fn startup_only_grants_the_main_window_its_declared_capability() {
             "allow-open-document",
             "allow-reopen-remembered-document",
             "allow-read-latest-document",
-            "allow-adopt-document-version",
             "allow-watch-document",
             "allow-unwatch-document",
             "allow-save-document",
@@ -47,7 +46,6 @@ fn startup_only_grants_the_main_window_its_declared_capability() {
     assert!(manifest.contains("open_document"));
     assert!(manifest.contains("reopen_remembered_document"));
     assert!(manifest.contains("read_latest_document"));
-    assert!(manifest.contains("adopt_document_version"));
     assert!(manifest.contains("watch_document"));
     assert!(manifest.contains("unwatch_document"));
     assert!(manifest.contains("save_document"));

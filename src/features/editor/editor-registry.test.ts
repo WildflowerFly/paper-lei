@@ -59,4 +59,15 @@ describe('EditorRegistry', () => {
     expect(registry.getText('readonly')).toBe('locked')
     expect(registry.get('readonly')?.revision).toBe(0)
   })
+
+  it('reloads a read-only document from disk and updates its saved baseline', () => {
+    const registry = new EditorRegistry()
+    registry.register('readonly', 'locked', 'locked', true)
+    registry.reload('readonly', 'updated externally')
+    expect(registry.getText('readonly')).toBe('updated externally')
+    expect(registry.isDirty('readonly')).toBe(false)
+    registry.setReadOnly('readonly', false)
+    registry.dispatch('readonly', { changes: { from: 0, insert: 'x' } })
+    expect(registry.isDirty('readonly')).toBe(true)
+  })
 })

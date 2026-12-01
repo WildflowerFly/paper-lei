@@ -13,7 +13,6 @@
     "allow-open-document",
     "allow-reopen-remembered-document",
     "allow-read-latest-document",
-    "allow-adopt-document-version",
     "allow-watch-document",
     "allow-unwatch-document",
     "allow-save-document",

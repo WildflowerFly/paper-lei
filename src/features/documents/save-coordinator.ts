@@ -1,17 +1,15 @@
-export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'conflict'
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error'
 
 export type SaveRequest = {
   documentId: string
   revision: number
   save: () => Promise<void>
   onSaved: () => void
-  onError?: (error: unknown) => void
 }
 
 type QueuedSave = SaveRequest & { resolve: () => void }
 
 type SaveEntry = {
-  paused: boolean
   queued?: QueuedSave
   running: boolean
 }
@@ -26,7 +24,6 @@ export class SaveCoordinator {
 
   saveNow(request: SaveRequest) {
     const entry = this.entry(request.documentId)
-    entry.paused = false
     return new Promise<void>((resolve) => {
       this.resolveQueued(entry)
       entry.queued = { ...request, resolve }
@@ -38,17 +35,9 @@ export class SaveCoordinator {
     return this.statuses.get(documentId) ?? 'idle'
   }
 
-  resume(documentId: string) {
-    const entry = this.entry(documentId)
-    entry.paused = false
-    this.setStatus(documentId, 'idle')
-  }
-
-  pause(documentId: string) {
-    const entry = this.entry(documentId)
-    this.resolveQueued(entry)
-    entry.paused = true
-    this.setStatus(documentId, 'conflict')
+  release(documentId: string) {
+    this.entries.delete(documentId)
+    this.statuses.delete(documentId)
   }
 
   dispose() {
@@ -60,7 +49,7 @@ export class SaveCoordinator {
   private entry(documentId: string) {
     let entry = this.entries.get(documentId)
     if (!entry) {
-      entry = { paused: false, running: false }
+      entry = { running: false }
       this.entries.set(documentId, entry)
     }
     return entry
@@ -75,17 +64,9 @@ export class SaveCoordinator {
       try {
         await request.save()
         request.onSaved()
-        this.setStatus(documentId, entry.paused ? 'conflict' : entry.queued ? 'saving' : 'saved')
+        this.setStatus(documentId, entry.queued ? 'saving' : 'saved')
       } catch (error) {
-        request.onError?.(error)
-        entry.paused = true
-        this.resolveQueued(entry)
-        const code = (error as { code?: string } | null)?.code
-        this.setStatus(
-          documentId,
-          code === 'CONFLICT' || code === 'CONFLICT_DURING_COMMIT' ? 'conflict' : 'error',
-          error,
-        )
+        if (!entry.queued) this.setStatus(documentId, 'error', error)
       } finally {
         request.resolve()
       }

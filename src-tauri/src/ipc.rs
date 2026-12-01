@@ -1,8 +1,8 @@
 use crate::file_watch::FileWatchRegistry;
 use crate::incoming_documents::{IncomingDocuments, IncomingDocumentsResult};
 use markdown_studio::documents::authorization::{
-    AuthorizationRegistry, AuthorizationToken, DiskVersion, EntryInspection, ErrorCode,
-    FolderEntry, IpcError, OpenDocument, OpenFolder, SaveResult, TextMetadata,
+    AuthorizationRegistry, AuthorizationToken, EntryInspection, ErrorCode, FolderEntry, IpcError,
+    OpenDocument, OpenFolder, SaveResult, TextMetadata,
 };
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -222,22 +222,6 @@ pub fn read_latest_document(
 }
 
 #[tauri::command]
-pub fn adopt_document_version(
-    window: WebviewWindow,
-    registry: State<'_, std::sync::Mutex<AuthorizationRegistry>>,
-    token: AuthorizationToken,
-    expected_disk_version: DiskVersion,
-) -> Result<OpenDocument, IpcError> {
-    if window.label() != "main" {
-        return Err(window_error());
-    }
-    registry
-        .lock()
-        .map_err(|_| IpcError::internal("The authorization service is unavailable"))?
-        .adopt_document_version(token, &expected_disk_version)
-}
-
-#[tauri::command]
 pub fn unwatch_document(
     window: WebviewWindow,
     watches: State<'_, std::sync::Mutex<FileWatchRegistry>>,
@@ -261,7 +245,6 @@ pub fn save_document(
     text: String,
     metadata: TextMetadata,
     revision: u64,
-    expected_disk_version: DiskVersion,
 ) -> Result<SaveResult, IpcError> {
     if window.label() != "main" {
         return Err(window_error());
@@ -271,21 +254,14 @@ pub fn save_document(
         registry
             .lock()
             .map_err(|_| IpcError::internal("The authorization service is unavailable"))?
-            .save_document(token, &text, &metadata, revision, &expected_disk_version)
+            .save_document(token, &text, &metadata, revision)
     }
     #[cfg(not(windows))]
     {
-        let _ = (
-            registry,
-            token,
-            text,
-            metadata,
-            revision,
-            expected_disk_version,
-        );
+        let _ = (registry, token, text, metadata, revision);
         Err(IpcError::new(
             markdown_studio::documents::authorization::ErrorCode::SaveFailed,
-            "Safe saving is supported only on validated Windows NTFS volumes",
+            "Document saving is supported only on validated Windows NTFS volumes",
         ))
     }
 }
@@ -337,7 +313,7 @@ pub async fn save_document_as(
         let _ = (registry, text, metadata, revision, path);
         Err(IpcError::new(
             markdown_studio::documents::authorization::ErrorCode::SaveFailed,
-            "Safe saving is supported only on validated Windows NTFS volumes",
+            "Document saving is supported only on validated Windows NTFS volumes",
         ))
     }
 }

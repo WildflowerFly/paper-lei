@@ -3,9 +3,13 @@ import { openSampleDocuments } from './sample-documents'
 
 type DesktopFileControls = {
   desktopCalls: { command: string; args?: Record<string, unknown> }[]
+  updateMeetingOnDisk: (text: string, options?: { notify?: boolean; replace?: boolean }) => void
+  holdNextDocumentRead?: boolean
+  finishDocumentRead?: () => void
   dropDocuments: (...names: string[]) => void
   previewDocumentDrag: (preview: { name: string; count: number } | null) => void
   moveDocumentDrag: (position: { x: number; y: number }) => void
+  failPartialSave?: boolean
 }
 
 test.beforeEach(async ({ page }) => {
@@ -26,7 +30,7 @@ test.beforeEach(async ({ page }) => {
         text,
         metadata: { bom: false, lineEndings: [], trailingNewline: false },
         readOnly: false,
-        diskVersion: { fileId: token, hash: 'hash', length: text.length, modified: 1 },
+        diskVersion: { fileId: token, hash: text, length: text.length, modified: 1 },
       }
     }
     const meeting = documentResult('meeting-token', '会议.md', '我的工作区\\项目', '# 会议记录')
@@ -41,6 +45,7 @@ test.beforeEach(async ({ page }) => {
       number,
       (event: { id: number; event: string; payload?: unknown }) => unknown
     >()
+    let notifyMeetingChanged: (() => unknown) | undefined
     let notifyIncomingDocuments: (() => unknown) | undefined
     desktop.previewDocumentDrag = () => {}
     desktop.dropDocuments = (...names) => {
@@ -50,6 +55,18 @@ test.beforeEach(async ({ page }) => {
       }
       desktop.previewDocumentDrag(null)
       notifyIncomingDocuments?.()
+    }
+    desktop.updateMeetingOnDisk = (text, { notify = true, replace = false } = {}) => {
+      const modified = meeting.diskVersion.modified + 1
+      if (replace) meeting.identity = { ...meeting.identity, index: `replacement-${modified}` }
+      meeting.text = text
+      meeting.diskVersion = {
+        fileId: meeting.identity.index,
+        hash: text,
+        length: text.length,
+        modified,
+      }
+      if (notify) notifyMeetingChanged?.()
     }
     desktop.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: 'main' } },
@@ -64,6 +81,14 @@ test.beforeEach(async ({ page }) => {
           if (args?.event === 'tauri://close-requested') {
             desktop.requestNativeClose = () =>
               callbacks.get(Number(args.handler))?.({ id: 1, event: 'tauri://close-requested' })
+          }
+          if (args?.event === 'document-changed') {
+            notifyMeetingChanged = () =>
+              callbacks.get(Number(args.handler))?.({
+                id: 1,
+                event: 'document-changed',
+                payload: meeting.token,
+              })
           }
           if (args?.event === 'incoming-documents') {
             notifyIncomingDocuments = () =>
@@ -101,13 +126,25 @@ test.beforeEach(async ({ page }) => {
         }
         if (command === 'save_document_as') return saved
         if (command === 'save_document' && args?.token === meeting.token) {
+          if (desktop.failPartialSave) {
+            desktop.updateMeetingOnDisk(String(args.text).slice(0, 4))
+            throw { code: 'DISK_FULL' }
+          }
           if (desktop.failSave) throw { code: 'DISK_FULL' }
-          meeting.text = String(args.text)
-          meeting.diskVersion = { ...meeting.diskVersion, modified: Number(args.revision) + 1 }
-          return { identity: meeting.identity, diskVersion: meeting.diskVersion }
+          desktop.updateMeetingOnDisk(String(args.text), { replace: true })
+          return structuredClone({ identity: meeting.identity, diskVersion: meeting.diskVersion })
         }
         if (command === 'read_latest_document') {
-          return [meeting, journal, agenda, saved].find(({ token }) => token === args?.token)
+          const snapshot = structuredClone(
+            [meeting, journal, agenda, saved].find(({ token }) => token === args?.token),
+          )
+          if (desktop.holdNextDocumentRead && args?.token === meeting.token) {
+            desktop.holdNextDocumentRead = false
+            await new Promise<void>((resolve) => {
+              desktop.finishDocumentRead = resolve
+            })
+          }
+          return snapshot
         }
         if (command === 'choose_and_open_folder') {
           return {
@@ -311,6 +348,113 @@ test('keeps edits off disk until manual save and discards changes only on confir
   await prompt.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByRole('tab', { name: /会议\.md/ })).toHaveCount(0)
   expect((await writes()).at(-1)?.args?.text).toBe('# 手动保存的版本 关闭时保存')
+})
+
+test('manual save overwrites the disk version even during a pending external refresh', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  await page.getByRole('menuitem', { name: /打开文件(?!夹)/ }).click()
+  await page.getByRole('tab', { name: '会议.md' }).click()
+  const editor = page.getByRole('textbox', { name: '源码编辑器' })
+  await editor.press('Control+A')
+  await page.keyboard.insertText('# 本地保存版本')
+
+  await page.evaluate(() => {
+    const desktop = window as unknown as DesktopFileControls
+    desktop.holdNextDocumentRead = true
+    desktop.updateMeetingOnDisk('# 保存前的外部版本', { replace: true })
+  })
+  await page.waitForFunction(() => (window as unknown as DesktopFileControls).finishDocumentRead)
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('status', { name: '文档保存状态' })).toHaveText('会议.md · 已保存')
+
+  const calls = await page.evaluate(() => {
+    const desktop = window as unknown as DesktopFileControls
+    const callsBeforeRefresh = [...desktop.desktopCalls]
+    desktop.finishDocumentRead?.()
+    return callsBeforeRefresh
+  })
+  expect(calls.filter(({ command }) => command === 'save_document')).toEqual([
+    {
+      command: 'save_document',
+      args: {
+        token: 'meeting-token',
+        text: '# 本地保存版本',
+        metadata: expect.any(Object),
+        revision: expect.any(Number),
+      },
+    },
+  ])
+  await expect
+    .poll(() =>
+      page.evaluate(
+        (offset) =>
+          (window as unknown as DesktopFileControls).desktopCalls
+            .slice(offset)
+            .some(({ command }) => command === 'read_latest_document'),
+        calls.length,
+      ),
+    )
+    .toBe(true)
+  await expect(editor).toHaveText('# 本地保存版本')
+  await expect(page.getByRole('region', { name: '文件冲突对比' })).toHaveCount(0)
+})
+
+test('automatically refreshes source and preview when an open file changes or is replaced', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  await page.getByRole('menuitem', { name: /打开文件(?!夹)/ }).click()
+  await page.getByRole('tab', { name: '会议.md' }).click()
+  const editor = page.getByRole('textbox', { name: '源码编辑器' })
+  const preview = page.frameLocator('iframe.preview-frame')
+  const status = page.getByRole('status', { name: '文档保存状态' })
+
+  await page.evaluate(() =>
+    (window as unknown as DesktopFileControls).updateMeetingOnDisk('# 第一次外部更新'),
+  )
+  await expect(editor).toHaveText('# 第一次外部更新')
+  await expect(preview.getByRole('heading', { name: '第一次外部更新' })).toBeVisible()
+
+  await editor.press('Control+End')
+  await page.keyboard.insertText(' 有未保存的编辑')
+  await expect(status).toHaveText('会议.md · 未保存')
+  await page.evaluate(() =>
+    (window as unknown as DesktopFileControls).updateMeetingOnDisk('# 外部替换版本', {
+      replace: true,
+    }),
+  )
+  await expect(editor).toHaveText('# 外部替换版本')
+  await expect(preview.getByRole('heading', { name: '外部替换版本' })).toBeVisible()
+  await expect(status).toHaveText('会议.md · 已保存')
+  await expect(page.getByRole('region', { name: '文件冲突对比' })).toHaveCount(0)
+  await editor.press('Control+Z')
+  await expect(editor).toHaveText('# 第一次外部更新 有未保存的编辑')
+  await expect(status).toHaveText('会议.md · 未保存')
+})
+
+test('a failed write does not reload the incomplete disk contents over the editor', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  await page.getByRole('menuitem', { name: /打开文件(?!夹)/ }).click()
+  await page.getByRole('tab', { name: '会议.md' }).click()
+  const editor = page.getByRole('textbox', { name: '源码编辑器' })
+  const status = page.getByRole('status', { name: '文档保存状态' })
+  await editor.press('Control+A')
+  await page.keyboard.insertText('# 写入中断后保留的完整内容')
+  await page.evaluate(() => Object.assign(window, { failPartialSave: true }))
+  await page.keyboard.press('Control+S')
+  await expect(status).toHaveText('会议.md · 保存失败')
+  await expect(editor).toHaveText('# 写入中断后保留的完整内容')
+  await page.evaluate(() => Object.assign(window, { failPartialSave: false }))
+  await page.getByRole('button', { name: '重试' }).click()
+  await expect(status).toHaveText('会议.md · 已保存')
+  await expect(editor).toHaveText('# 写入中断后保留的完整内容')
 })
 
 test('intercepts the native window close while there are unsaved changes', async ({ page }) => {

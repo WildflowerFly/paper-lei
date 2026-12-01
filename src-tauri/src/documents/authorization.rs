@@ -107,8 +107,6 @@ pub enum ErrorCode {
     SaveFailed,
     DiskFull,
     FileBusy,
-    Conflict,
-    ConflictDuringCommit,
     ResourceBlocked,
     RenderTimeout,
     ExportFailed,
@@ -603,31 +601,13 @@ impl AuthorizationRegistry {
     }
 
     pub fn read_latest_document(
-        &self,
-        token: AuthorizationToken,
-    ) -> Result<OpenDocument, IpcError> {
-        self.read_document_version(token, true)
-    }
-
-    pub fn adopt_document_version(
         &mut self,
         token: AuthorizationToken,
-        expected: &DiskVersion,
     ) -> Result<OpenDocument, IpcError> {
-        let document = self.read_latest_document(token)?;
-        if &document.disk_version != expected {
-            return Err(IpcError::new(
-                ErrorCode::Conflict,
-                "The file changed again before the version was confirmed",
-            ));
+        let document = self.read_document_version(token, true)?;
+        if let Some(grant) = self.grants.get_mut(&token) {
+            grant.identity = document.identity.clone();
         }
-        let grant = self.grants.get_mut(&token).ok_or_else(|| {
-            IpcError::new(ErrorCode::InvalidToken, "Authorization token is invalid")
-        })?;
-        grant.identity = FileIdentity {
-            volume: document.identity.volume,
-            index: document.identity.index.clone(),
-        };
         Ok(document)
     }
 
@@ -646,7 +626,8 @@ impl AuthorizationRegistry {
             ));
         }
         let current = open_entry(&grant.canonical_path).map_err(IpcError::from_io)?;
-        if current.canonical_path != grant.canonical_path
+        if current.is_directory
+            || current.canonical_path != grant.canonical_path
             || (!allow_replaced_identity && current.identity != grant.identity)
         {
             return Err(IpcError::new(
@@ -667,8 +648,7 @@ impl AuthorizationRegistry {
             .map_err(IpcError::from_io)?
             .permissions()
             .readonly();
-        let (disk_version, bytes) =
-            snapshot_document(&grant.canonical_path, &file, &actual_identity)?;
+        let (disk_version, bytes) = snapshot_document(&file, &actual_identity)?;
         let (text, metadata) = decode_document(&bytes)?;
         Ok(OpenDocument {
             token,
@@ -694,7 +674,6 @@ impl AuthorizationRegistry {
         text: &str,
         metadata: &TextMetadata,
         revision: u64,
-        expected: &DiskVersion,
     ) -> Result<SaveResult, IpcError> {
         let grant = self.grants.get_mut(&token).ok_or_else(|| {
             IpcError::new(ErrorCode::InvalidToken, "Authorization token is invalid")
@@ -705,35 +684,19 @@ impl AuthorizationRegistry {
                 "A directory token cannot save a document",
             ));
         }
-        let current = open_entry(&grant.canonical_path).map_err(IpcError::from_io)?;
-        if current.identity != grant.identity {
-            return Err(IpcError::new(
-                ErrorCode::Conflict,
-                "The authorized file identity has changed",
-            ));
-        }
-        let (actual, _) = super::safe_save::snapshot(&grant.canonical_path)
-            .map_err(|error| map_save_io_error(error, "The file could not be inspected"))?;
-        if &actual != expected {
-            return Err(IpcError::new(
-                ErrorCode::Conflict,
-                "The file changed on disk since it was opened",
-            ));
-        }
         let encoded = encode_document(text, metadata);
-        let receipt = super::safe_save::save_with_hook(
+        let disk_version = super::file_io::write_document(
             &grant.canonical_path,
-            Some(expected),
+            super::file_io::SaveMode::Overwrite,
             &encoded,
-            |_| Ok(()),
         )
         .map_err(map_save_failure)?;
-        let entry = open_entry(&grant.canonical_path).map_err(IpcError::from_io)?;
-        grant.identity = entry.identity.clone();
+        let identity = disk_file_identity(&disk_version.file_id)?;
+        grant.identity = identity.clone();
         Ok(SaveResult {
             revision,
-            identity: entry.identity,
-            disk_version: receipt.version,
+            identity,
+            disk_version,
         })
     }
 
@@ -770,42 +733,29 @@ impl AuthorizationRegistry {
             .and_then(|value| value.to_str())
             .ok_or_else(|| IpcError::new(ErrorCode::InvalidName, "The filename is invalid"))?;
         validate_name(target_name)?;
-        if target.exists() {
-            return Err(IpcError::new(
-                ErrorCode::AlreadyExists,
-                "The target already exists; it was not overwritten",
-            ));
-        }
         let encoded = encode_document(text, metadata);
-        let receipt = super::safe_save::save_with_hook(&target, None, &encoded, |_| Ok(()))
-            .map_err(map_save_failure)?;
+        let disk_version =
+            super::file_io::write_document(&target, super::file_io::SaveMode::CreateNew, &encoded)
+                .map_err(map_save_failure)?;
         let token = self.authorize_file(&target)?;
         let mut document = self.read_document(token)?;
-        document.disk_version = receipt.version;
+        document.disk_version = disk_version;
         Ok(document)
     }
 }
 
 fn snapshot_document(
-    path: &Path,
-    _file: &File,
-    identity: &FileIdentity,
+    file: &File,
+    _identity: &FileIdentity,
 ) -> Result<(DiskVersion, Vec<u8>), IpcError> {
     #[cfg(windows)]
     {
-        let (version, bytes) = super::safe_save::snapshot(path)
-            .map_err(|error| map_save_io_error(error, "The file could not be read"))?;
-        if disk_file_identity(&version.file_id)? != *identity {
-            return Err(IpcError::new(
-                ErrorCode::PathOutOfScope,
-                "The authorized entry has changed",
-            ));
-        }
-        Ok((version, bytes))
+        super::file_io::snapshot_file(file)
+            .map_err(|error| map_save_io_error(error, "The file could not be read"))
     }
     #[cfg(not(windows))]
     {
-        let mut file = _file;
+        let mut file = file;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(IpcError::from_io)?;
         let modified = file
@@ -817,7 +767,7 @@ fn snapshot_document(
             .unwrap_or_default();
         Ok((
             DiskVersion {
-                file_id: format!("{}:{}", identity.volume, identity.index),
+                file_id: format!("{}:{}", _identity.volume, _identity.index),
                 hash: blake3::hash(&bytes).to_hex().to_string(),
                 length: bytes.len() as u64,
                 modified,
@@ -833,18 +783,18 @@ fn disk_file_identity(file_id: &str) -> Result<FileIdentity, IpcError> {
     let volume = parts
         .next()
         .and_then(|value| value.parse().ok())
-        .ok_or_else(|| IpcError::new(ErrorCode::Conflict, "The disk identity is invalid"))?;
+        .ok_or_else(|| IpcError::new(ErrorCode::SaveFailed, "The disk identity is invalid"))?;
     let high = parts
         .next()
         .and_then(|value| value.parse::<u32>().ok())
-        .ok_or_else(|| IpcError::new(ErrorCode::Conflict, "The disk identity is invalid"))?;
+        .ok_or_else(|| IpcError::new(ErrorCode::SaveFailed, "The disk identity is invalid"))?;
     let low = parts
         .next()
         .and_then(|value| value.parse::<u32>().ok())
-        .ok_or_else(|| IpcError::new(ErrorCode::Conflict, "The disk identity is invalid"))?;
+        .ok_or_else(|| IpcError::new(ErrorCode::SaveFailed, "The disk identity is invalid"))?;
     if parts.next().is_some() {
         return Err(IpcError::new(
-            ErrorCode::Conflict,
+            ErrorCode::SaveFailed,
             "The disk identity is invalid",
         ));
     }
@@ -856,41 +806,24 @@ fn disk_file_identity(file_id: &str) -> Result<FileIdentity, IpcError> {
 
 #[cfg(windows)]
 fn map_save_io_error(error: std::io::Error, message: &str) -> IpcError {
-    let code = match error.kind() {
-        std::io::ErrorKind::NotFound => ErrorCode::NotFound,
-        std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-        _ if error.raw_os_error() == Some(112) => ErrorCode::DiskFull,
-        _ if matches!(error.raw_os_error(), Some(32 | 33)) => ErrorCode::FileBusy,
+    let code = match (error.raw_os_error(), error.kind()) {
+        (Some(112), _) => ErrorCode::DiskFull,
+        (Some(32 | 33), _) => ErrorCode::FileBusy,
+        (_, std::io::ErrorKind::NotFound) => ErrorCode::NotFound,
+        (_, std::io::ErrorKind::PermissionDenied) => ErrorCode::PermissionDenied,
+        (_, std::io::ErrorKind::AlreadyExists) => ErrorCode::AlreadyExists,
         _ => ErrorCode::SaveFailed,
     };
     IpcError::new(code, message)
 }
 
 #[cfg(windows)]
-fn map_save_failure(failure: super::safe_save::SaveFailure) -> IpcError {
-    let code = match failure.code {
-        "CONFLICT" => ErrorCode::Conflict,
-        "CONFLICT_DURING_COMMIT" => ErrorCode::ConflictDuringCommit,
-        _ => failure
-            .cause
-            .map(|error| map_save_io_error(error, "The file could not be saved").code)
-            .unwrap_or(ErrorCode::SaveFailed),
-    };
-    let mut result = IpcError::new(code, "The file could not be saved safely");
+fn map_save_failure(error: std::io::Error) -> IpcError {
+    let mut result = map_save_io_error(error, "无法写入 Markdown 文件，当前编辑仍保留在内存中");
     result.retryable = matches!(
-        code,
+        result.code,
         ErrorCode::DiskFull | ErrorCode::FileBusy | ErrorCode::SaveFailed
     );
-    if let Some(recovery) = failure.recovery {
-        result.details = Some(serde_json::json!({ "recoveryAvailable": true }));
-        result.operation_id = Some(
-            recovery
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
-        );
-    }
     result
 }
 
@@ -1362,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_version_requires_explicit_adoption_after_file_replacement() {
+    fn latest_version_updates_authorization_after_file_replacement() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("notes.md");
         let replacement = directory.path().join("replacement.md");
@@ -1370,7 +1303,6 @@ mod tests {
         fs::write(&replacement, "disk").unwrap();
         let mut registry = AuthorizationRegistry::default();
         let token = registry.authorize_file(&path).unwrap();
-        let baseline = registry.read_document(token).unwrap();
         fs::remove_file(&path).unwrap();
         fs::rename(&replacement, &path).unwrap();
 
@@ -1380,17 +1312,29 @@ mod tests {
         );
         let latest = registry.read_latest_document(token).unwrap();
         assert_eq!(latest.text, "disk");
-        assert_eq!(
-            registry
-                .adopt_document_version(token, &baseline.disk_version)
-                .unwrap_err()
-                .code,
-            ErrorCode::Conflict
-        );
-        registry
-            .adopt_document_version(token, &latest.disk_version)
-            .unwrap();
         assert_eq!(registry.read_document(token).unwrap().text, "disk");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_save_overwrites_replaced_file_without_a_prior_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.md");
+        let replacement = directory.path().join("replacement.md");
+        fs::write(&path, "base").unwrap();
+        let mut registry = AuthorizationRegistry::default();
+        let baseline = registry.open_selected_document(&path).unwrap();
+        fs::write(&replacement, "external").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let saved = registry
+            .save_document(baseline.token, "local", &baseline.metadata, 1)
+            .unwrap();
+        let disk = registry.read_document(baseline.token).unwrap();
+        assert_eq!(disk.text, "local");
+        assert_eq!(saved.identity, disk.identity);
+        assert_eq!(saved.disk_version.hash, disk.disk_version.hash);
     }
 
     #[test]

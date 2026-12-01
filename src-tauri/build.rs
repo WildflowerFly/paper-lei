@@ -11,7 +11,6 @@ fn main() {
             "open_document",
             "reopen_remembered_document",
             "read_latest_document",
-            "adopt_document_version",
             "watch_document",
             "unwatch_document",
             "save_document",

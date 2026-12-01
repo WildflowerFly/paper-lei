@@ -10,8 +10,6 @@ export type IpcErrorCode =
   | 'READ_ONLY'
   | 'DISK_FULL'
   | 'FILE_BUSY'
-  | 'CONFLICT'
-  | 'CONFLICT_DURING_COMMIT'
   | 'RESOURCE_BLOCKED'
   | 'RENDER_TIMEOUT'
   | 'EXPORT_FAILED'
@@ -80,21 +78,11 @@ export interface DiskVersion {
   modified: number
 }
 
-export interface SaveDocumentRequest {
-  token: AuthorizationToken
-  text: string
-  metadata: TextMetadata
-  revision: number
-  expectedDiskVersion: DiskVersion
-}
-
 export interface SaveResult {
   revision: number
   identity: FileIdentity
   diskVersion: DiskVersion
 }
-
-export type DocumentChangedEvent = { token: AuthorizationToken }
 
 export type TauriInvoke = <Result>(
   command: string,
@@ -139,9 +127,6 @@ export function createFileIpc(invoke: TauriInvoke) {
     readLatestDocument(token: AuthorizationToken): Promise<OpenDocument> {
       return invoke<OpenDocument>('read_latest_document', { token })
     },
-    adoptDocumentVersion(token: AuthorizationToken, expectedDiskVersion: DiskVersion) {
-      return invoke<OpenDocument>('adopt_document_version', { token, expectedDiskVersion })
-    },
     watchDocument(token: AuthorizationToken): Promise<void> {
       return invoke<void>('watch_document', { token })
     },
@@ -153,14 +138,12 @@ export function createFileIpc(invoke: TauriInvoke) {
       text: string,
       metadata: TextMetadata,
       revision: number,
-      expectedDiskVersion: DiskVersion,
     ): Promise<SaveResult> {
       return invoke<SaveResult>('save_document', {
         token,
         text,
         metadata,
         revision,
-        expectedDiskVersion,
       })
     },
     saveDocumentAs(
